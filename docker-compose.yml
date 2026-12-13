@@ -1,0 +1,14 @@
+services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: iot-mosquitto
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1883:1883"
+    volumes:
+      - ./lab/mosquitto/config:/mosquitto/config:ro
+      - mosquitto_data:/mosquitto/data
+    mem_limit: 128m
+
+volumes:
+  mosquitto_data:
