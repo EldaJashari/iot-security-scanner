@@ -6,6 +6,8 @@ finding, severity and recommendation.
 """
 
 import json
+import hashlib
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,10 +15,25 @@ from scanner import risk_analyzer
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT_DIR = ROOT / "reports" / "generated"
+SCHEMA_VERSION = "1.0"
+
+
+def _finding_id(device: str, finding: dict) -> str:
+    """Build a stable identifier from the finding type and its asset/location."""
+    identity = {
+        "type": finding.get("type") or "unknown",
+        "asset": finding.get("target") or finding.get("device") or device,
+        "endpoint": finding.get("endpoint"),
+        "topic": finding.get("topic"),
+    }
+    canonical = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return f"finding-{digest}"
 
 
 def _finding_entry(device: str, finding: dict, timestamp: str) -> dict:
     entry = {
+        "finding_id": _finding_id(device, finding),
         "timestamp": timestamp,
         "device": device,
         "finding": finding.get("title") or finding.get("type"),
@@ -31,7 +48,13 @@ def _finding_entry(device: str, finding: dict, timestamp: str) -> dict:
     return entry
 
 
-def generate_report(device: str, findings: list[dict], scan_metadata: dict | None = None) -> dict:
+def generate_report(
+    device: str,
+    findings: list[dict],
+    scan_metadata: dict | None = None,
+    inventory: dict | list | None = None,
+    evidence: dict | None = None,
+) -> dict:
     """Build a report dictionary.
 
     findings should already be classified by risk_analyzer; any that are
@@ -40,9 +63,13 @@ def generate_report(device: str, findings: list[dict], scan_metadata: dict | Non
     timestamp = datetime.now(timezone.utc).isoformat()
     classified = [f if "severity" in f else risk_analyzer.classify_finding(f) for f in findings]
     return {
+        "schema_version": SCHEMA_VERSION,
+        "scan_id": str(uuid.uuid4()),
         "report_generated_at": timestamp,
         "device": device,
         "scan_metadata": scan_metadata or {},
+        "inventory": inventory if inventory is not None else {},
+        "evidence": evidence if isinstance(evidence, dict) else {},
         "summary": risk_analyzer.summarize(classified),
         "findings": [_finding_entry(device, f, timestamp) for f in classified],
     }

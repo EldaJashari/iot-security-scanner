@@ -31,7 +31,9 @@ def run_full_scan():
     mqtt_scanner.print_summary(mqtt_results)
 
     # Reuse the MQTT scanner's bounded sensor-topic capture for inventory.
-    inventory = device_fingerprinting.identify_devices(network_results, mqtt_results)
+    inventory = device_fingerprinting.identify_devices(
+        network_results, mqtt_results, http_results
+    )
     device_fingerprinting.print_inventory(inventory)
 
     # 4. Combine and classify security findings
@@ -80,9 +82,13 @@ def run_full_scan():
         device="IoT Lab",
         findings=classified_findings,
         scan_metadata=scan_metadata,
+        inventory=inventory,
+        evidence={
+            "network": network_results or {},
+            "http": http_results or [],
+            "mqtt": mqtt_results or {},
+        },
     )
-    # Keep the inventory directly accessible while preserving existing report fields.
-    report["inventory"] = inventory
 
     report_path = report_generator.save_report(report)
 

@@ -99,7 +99,11 @@ def _sensor_from_mqtt_results(mqtt_results: dict | None) -> dict:
     }
 
 
-def identify_devices(network_results: dict, mqtt_results: dict | None = None) -> dict:
+def identify_devices(
+    network_results: dict,
+    mqtt_results: dict | None = None,
+    http_results: list[dict] | None = None,
+) -> dict:
     """Identify listening lab assets and the sensor from captured telemetry.
 
     ``mqtt_results`` is the existing MQTT scanner result. Reusing its sample
@@ -107,6 +111,12 @@ def identify_devices(network_results: dict, mqtt_results: dict | None = None) ->
     """
     if network_results.get("target") != LOCAL_TARGET:
         raise ValueError("Device inventory is restricted to 127.0.0.1.")
+
+    http_device_ids = {
+        result.get("target_name"): result.get("exposed_info", {}).get("device_id")
+        for result in (http_results or [])
+        if isinstance(result, dict) and isinstance(result.get("exposed_info"), dict)
+    }
 
     inventory = []
     for port_info in network_results.get("open_ports", []):
@@ -116,6 +126,7 @@ def identify_devices(network_results: dict, mqtt_results: dict | None = None) ->
         inventory.append({
             "device_name": profile["device_name"] if profile else "Unknown Device",
             "device_type": profile["device_type"] if profile else "Unknown",
+            "device_id": http_device_ids.get(profile["device_name"]) if profile else None,
             "ip_address": network_results["target"],
             "port": port,
             "protocol": port_info["protocol"],
