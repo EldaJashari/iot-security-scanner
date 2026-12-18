@@ -1,7 +1,12 @@
-"""Device Fingerprinting and Inventory."""
+"""Device fingerprinting and inventory for the local IoT lab."""
 
+import json
+import math
 from datetime import datetime, timezone
 
+
+LOCAL_TARGET = "127.0.0.1"
+SENSOR_TOPIC = "iot/sensor/data"
 
 DEVICE_PROFILES = {
     1883: {
@@ -19,59 +24,134 @@ DEVICE_PROFILES = {
 }
 
 
-def identify_devices(network_results: dict) -> dict:
-    """Identify IoT devices using discovered network services."""
+def _valid_sensor_telemetry(sample_message: dict | None) -> dict | None:
+    """Return parsed telemetry only when it matches the lab sensor payload."""
+    if not isinstance(sample_message, dict) or sample_message.get("topic") != SENSOR_TOPIC:
+        return None
+
+    payload = sample_message.get("payload")
+    if not isinstance(payload, str):
+        return None
+
+    try:
+        telemetry = json.loads(payload)
+    except (json.JSONDecodeError, TypeError):
+        return None
+
+    if not isinstance(telemetry, dict):
+        return None
+
+    device_id = telemetry.get("device_id")
+    temperature = telemetry.get("temperature")
+    humidity = telemetry.get("humidity")
+    status = telemetry.get("status")
+    timestamp = telemetry.get("timestamp")
+
+    if not isinstance(device_id, str) or not device_id.strip():
+        return None
+    if not _is_finite_number(temperature):
+        return None
+    if not _is_finite_number(humidity):
+        return None
+    if status != "online" or not isinstance(timestamp, str) or not timestamp.strip():
+        return None
+
+    try:
+        datetime.fromisoformat(timestamp.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+    return telemetry
+
+
+def _is_finite_number(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _sensor_from_mqtt_results(mqtt_results: dict | None) -> dict:
+    """Build the sensor inventory row from the MQTT scanner's bounded capture."""
+    sample_message = None
+    checks = mqtt_results.get("checks", {}) if isinstance(mqtt_results, dict) else {}
+    for subscription in checks.get("subscribe", []):
+        if subscription.get("topic") == SENSOR_TOPIC and subscription.get("allowed"):
+            sample_message = subscription.get("sample_message")
+            break
+
+    telemetry = _valid_sensor_telemetry(sample_message)
+    available = telemetry is not None
+    return {
+        "device_name": "Smart Sensor" if available else "Smart Sensor (not detected)",
+        "device_type": "IoT Sensor",
+        "device_id": telemetry["device_id"].strip() if available else None,
+        "ip_address": LOCAL_TARGET,
+        "port": None,
+        "protocol": "MQTT",
+        "service": "MQTT client",
+        "product": None,
+        "version": None,
+        "status": "Available" if available else "Not detected",
+        "associated_device": "MQTT Broker (127.0.0.1:1883)",
+    }
+
+
+def identify_devices(network_results: dict, mqtt_results: dict | None = None) -> dict:
+    """Identify listening lab assets and the sensor from captured telemetry.
+
+    ``mqtt_results`` is the existing MQTT scanner result. Reusing its sample
+    avoids opening a second broker connection or publishing test telemetry.
+    """
+    if network_results.get("target") != LOCAL_TARGET:
+        raise ValueError("Device inventory is restricted to 127.0.0.1.")
 
     inventory = []
-
-    for port_info in network_results["open_ports"]:
+    for port_info in network_results.get("open_ports", []):
         port = port_info["port"]
         service = port_info["service"]
-
         profile = DEVICE_PROFILES.get(port)
-
-        if profile is None:
-            device_name = "Unknown Device"
-            device_type = "Unknown"
-        else:
-            device_name = profile["device_name"]
-            device_type = profile["device_type"]
-
-        product = service.get("product")
-        version = service.get("version")
-
         inventory.append({
-            "device_name": device_name,
-            "device_type": device_type,
+            "device_name": profile["device_name"] if profile else "Unknown Device",
+            "device_type": profile["device_type"] if profile else "Unknown",
             "ip_address": network_results["target"],
             "port": port,
             "protocol": port_info["protocol"],
             "service": service["name"],
-            "product": product,
-            "version": version,
+            "product": service.get("product"),
+            "version": service.get("version"),
             "status": "Reachable",
         })
 
+    inventory.append(_sensor_from_mqtt_results(mqtt_results))
+    detected_devices = sum(device["status"] != "Not detected" for device in inventory)
     return {
         "scanned_at": datetime.now(timezone.utc).isoformat(),
         "total_devices": len(inventory),
+        "detected_devices": detected_devices,
         "devices": inventory,
     }
 
 
 def print_inventory(inventory: dict) -> None:
-    """Display discovered IoT device inventory."""
-
+    """Display the discovered IoT device inventory."""
     print("\n=== IoT DEVICE INVENTORY ===")
-    print(f"Total devices identified: {inventory['total_devices']}")
+    print(f"Detected devices: {inventory['detected_devices']} of {inventory['total_devices']}")
 
     for device in inventory["devices"]:
         print(f"\nDevice: {device['device_name']}")
         print(f"Type: {device['device_type']}")
+        print(f"Device ID: {device.get('device_id') or 'Unknown'}")
         print(f"IP Address: {device['ip_address']}")
-        print(f"Port: {device['port']}/{device['protocol']}")
+        if device["port"] is None:
+            print("Listening port: None (MQTT client)")
+        else:
+            print(f"Port: {device['port']}/{device['protocol']}")
         print(f"Service: {device['service']}")
         print(f"Product: {device['product'] or 'Unknown'}")
         print(f"Version: {device['version'] or 'Unknown'}")
         print(f"Status: {device['status']}")
-
+        if device.get("associated_device"):
+            print(f"Associated with: {device['associated_device']}")

@@ -25,8 +25,14 @@ def run_full_scan():
 
     # 3. MQTT security checks
     print("\n[3/4] Running MQTT Scanner...")
-    mqtt_results = mqtt_scanner.scan_mqtt_broker(listen_seconds=3)
+    # The lab sensor publishes every five seconds; observe long enough to catch
+    # a normal telemetry interval without creating another broker connection.
+    mqtt_results = mqtt_scanner.scan_mqtt_broker(listen_seconds=6)
     mqtt_scanner.print_summary(mqtt_results)
+
+    # Reuse the MQTT scanner's bounded sensor-topic capture for inventory.
+    inventory = device_fingerprinting.identify_devices(network_results, mqtt_results)
+    device_fingerprinting.print_inventory(inventory)
 
     # 4. Combine and classify security findings
     print("\n[4/4] Analyzing security findings...")
@@ -67,6 +73,7 @@ def run_full_scan():
             "target": f"{mqtt_results['host']}:{mqtt_results['port']}",
             "reachable": mqtt_results["reachable"],
         },
+        "inventory": inventory,
     }
 
     report = report_generator.generate_report(
@@ -74,13 +81,15 @@ def run_full_scan():
         findings=classified_findings,
         scan_metadata=scan_metadata,
     )
+    # Keep the inventory directly accessible while preserving existing report fields.
+    report["inventory"] = inventory
 
     report_path = report_generator.save_report(report)
 
     print("\n" + "=" * 55)
     print("              FINAL SCAN SUMMARY")
     print("=" * 55)
-    print(f"Devices checked: {len(http_results) + 1}")
+    print(f"Devices detected: {inventory['detected_devices']} of {inventory['total_devices']}")
     print(f"Open network ports: {network_results['summary']['total_open_ports']}")
     print(f"Total security findings: {len(classified_findings)}")
     print(f"High:   {risk_summary.get('High', 0)}")
