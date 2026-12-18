@@ -11,5 +11,6 @@ __pycache__/
 *.log
 logs/
 reports/generated/
+reports/history/
 .DS_Store
 Thumbs.db

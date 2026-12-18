@@ -54,6 +54,7 @@ def generate_report(
     scan_metadata: dict | None = None,
     inventory: dict | list | None = None,
     evidence: dict | None = None,
+    baseline: dict | None = None,
 ) -> dict:
     """Build a report dictionary.
 
@@ -70,6 +71,7 @@ def generate_report(
         "scan_metadata": scan_metadata or {},
         "inventory": inventory if inventory is not None else {},
         "evidence": evidence if isinstance(evidence, dict) else {},
+        "baseline": baseline if isinstance(baseline, dict) else {},
         "summary": risk_analyzer.summarize(classified),
         "findings": [_finding_entry(device, f, timestamp) for f in classified],
     }

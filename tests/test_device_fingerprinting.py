@@ -21,6 +21,13 @@ def _network_results():
     }
 
 
+def _http_results():
+    return [
+        {"target_name": "IoT Camera", "exposed_info": {"device_id": "iot-camera-01"}},
+        {"target_name": "IoT Gateway", "exposed_info": {"device_id": "iot-gateway-01"}},
+    ]
+
+
 def _mqtt_results(payload=None, topic="iot/sensor/data"):
     subscription = {"topic": topic, "allowed": True, "sample_message": None}
     if payload is not None:
@@ -48,10 +55,21 @@ class TestDeviceFingerprinting(unittest.TestCase):
         self.assertEqual(broker["product"], "Mosquitto")
 
     def test_identifies_camera_and_gateway(self):
-        inventory = device_fingerprinting.identify_devices(_network_results())
+        inventory = device_fingerprinting.identify_devices(
+            _network_results(), http_results=_http_results()
+        )
         by_port = {d["port"]: d for d in inventory["devices"] if d["port"] is not None}
         self.assertEqual(by_port[8080]["device_name"], "IoT Camera")
         self.assertEqual(by_port[8081]["device_name"], "IoT Gateway")
+        self.assertEqual(by_port[8080]["device_id"], "iot-camera-01")
+        self.assertEqual(by_port[8081]["device_id"], "iot-gateway-01")
+
+    def test_missing_http_identity_evidence_is_not_invented(self):
+        inventory = device_fingerprinting.identify_devices(_network_results())
+        by_port = {d["port"]: d for d in inventory["devices"] if d["port"] is not None}
+        self.assertIsNone(by_port[8080]["device_id"])
+        self.assertIsNone(by_port[8081]["device_id"])
+        self.assertIsNone(by_port[1883]["device_id"])
 
     def test_identifies_sensor_from_valid_telemetry_capture(self):
         inventory = device_fingerprinting.identify_devices(

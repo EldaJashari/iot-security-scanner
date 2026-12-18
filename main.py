@@ -1,4 +1,5 @@
 from scanner import device_fingerprinting
+from scanner import baseline_checker
 """Main entry point for the IoT Security Scanner."""
 
 from scanner import http_scanner
@@ -6,6 +7,7 @@ from scanner import mqtt_scanner
 from scanner import network_scanner
 from scanner import risk_analyzer
 from scanner import report_generator
+from scanner import scan_history
 
 
 def run_full_scan():
@@ -35,6 +37,10 @@ def run_full_scan():
         network_results, mqtt_results, http_results
     )
     device_fingerprinting.print_inventory(inventory)
+
+    # Evaluate existing HTTP and MQTT evidence without additional network checks.
+    baseline = baseline_checker.evaluate_baseline(http_results, mqtt_results)
+    baseline_checker.print_baseline(baseline)
 
     # 4. Combine and classify security findings
     print("\n[4/4] Analyzing security findings...")
@@ -88,7 +94,9 @@ def run_full_scan():
             "http": http_results or [],
             "mqtt": mqtt_results or {},
         },
+        baseline=baseline,
     )
+    report = scan_history.record_scan(report)
 
     report_path = report_generator.save_report(report)
 
