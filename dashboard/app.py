@@ -3,11 +3,17 @@
 import json
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import streamlit as st
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from dashboard.theme import apply_theme, metric_card
+
 REPORTS_DIR = ROOT / "reports"
 MAIN_SCRIPT = ROOT / "main.py"
 PAGES = (
@@ -91,16 +97,32 @@ def _detected_devices(report: dict) -> int:
 
 
 def _report_label(report: dict) -> str:
-    timestamp = report.get("report_generated_at", "Unknown time")
-    scan_id = report.get("scan_id", "No scan ID")
-    return f"{timestamp} | {scan_id}"
+    timestamp = _format_timestamp(report.get("report_generated_at"))
+    scan_id = str(report.get("scan_id", "No scan ID"))
+    return f"{timestamp} | {scan_id[:8]}"
+
+
+def _format_timestamp(value) -> str:
+    if not isinstance(value, str) or not value:
+        return "Unknown time"
+    try:
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if timestamp.tzinfo is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        return timestamp.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except ValueError:
+        return value
 
 
 def _public_report(report: dict) -> dict:
     return {key: value for key, value in report.items() if key != "_source_path"}
 
 
-def _show_table(rows: list[dict], empty_message: str = "No data is available for this selection.") -> None:
+def _show_table(
+    rows: list[dict],
+    empty_message: str = "No data is available for this selection.",
+    numeric_columns: tuple[str, ...] = (),
+) -> None:
     if rows:
         safe_rows = [
             {
@@ -109,7 +131,16 @@ def _show_table(rows: list[dict], empty_message: str = "No data is available for
             }
             for row in rows
         ]
-        st.dataframe(safe_rows, use_container_width=True, hide_index=True)
+        column_config = {
+            name: st.column_config.NumberColumn(name, format="%d", width="small")
+            for name in numeric_columns
+        }
+        st.dataframe(
+            safe_rows,
+            column_config=column_config,
+            use_container_width=True,
+            hide_index=True,
+        )
     else:
         st.info(empty_message)
 
@@ -168,6 +199,7 @@ def _render_run_status() -> None:
 
 def _render_dashboard(reports: list[dict]) -> None:
     st.title("Security Overview")
+    st.caption("Local lab assessment status and recent scan activity")
     if not reports:
         st.info("No JSON scan reports were found. Run a scan to populate the dashboard.")
         return
@@ -176,41 +208,54 @@ def _render_dashboard(reports: list[dict]) -> None:
     summary = _summary(latest)
     baseline_summary = _baseline(latest).get("summary", {})
     baseline_summary = baseline_summary if isinstance(baseline_summary, dict) else {}
-    columns = st.columns(4)
-    columns[0].metric("Detected devices", _detected_devices(latest))
-    columns[1].metric("Total findings", summary.get("total", len(_findings(latest))))
-    columns[2].metric("High findings", summary.get("High", 0))
-    columns[3].metric("Medium findings", summary.get("Medium", 0))
+    columns = st.columns(5)
+    kpis = (
+        ("Detected devices", _detected_devices(latest), "neutral"),
+        ("Total findings", summary.get("total", len(_findings(latest))), "neutral"),
+        ("High findings", summary.get("High", 0), "high"),
+        ("Medium findings", summary.get("Medium", 0), "medium"),
+        ("Low findings", summary.get("Low", 0), "low"),
+    )
+    for column, (label, value, tone) in zip(columns, kpis):
+        column.markdown(metric_card(label, value, tone), unsafe_allow_html=True)
 
     st.subheader("Latest baseline")
     baseline_columns = st.columns(3)
     baseline_available = bool(_baseline(latest).get("checks"))
     for column, status in zip(baseline_columns, ("PASS", "FAIL", "UNKNOWN")):
         value = baseline_summary.get(status, 0) if baseline_available else "—"
-        column.metric(status, value)
+        tone = {"PASS": "pass", "FAIL": "fail", "UNKNOWN": "unknown"}[status]
+        column.markdown(metric_card(status, value, tone), unsafe_allow_html=True)
 
     left, right = st.columns([1, 1])
     with left:
         st.subheader("Finding severity")
-        st.bar_chart(_severity_rows(latest), x="Severity", y="Findings", height=240)
+        st.bar_chart(
+            _severity_rows(latest),
+            x="Severity",
+            y="Findings",
+            color="Severity",
+            height=230,
+        )
     with right:
         st.subheader("Recent scans")
         rows = []
         for report in reports[:6]:
             report_summary = _summary(report)
             rows.append({
-                "Scanned at": report.get("report_generated_at", "Unknown"),
-                "Scan ID": report.get("scan_id", "Unknown"),
+                "Scanned at": _format_timestamp(report.get("report_generated_at")),
+                "Scan": str(report.get("scan_id", "Unknown"))[:8],
                 "Findings": report_summary.get("total", len(_findings(report))),
                 "Devices": _detected_devices(report),
             })
-        _show_table(rows)
+        _show_table(rows, numeric_columns=("Findings", "Devices"))
 
-    st.caption(f"Latest scan: {_report_label(latest)}")
+    st.caption(f"Latest scan: {_report_label(latest)}  |  Full scan ID: {latest.get('scan_id', 'Unknown')}")
 
 
 def _render_inventory(reports: list[dict]) -> None:
     st.title("Device Inventory")
+    st.caption("Assets observed in the latest scan")
     if not reports:
         st.info("No reports are available.")
         return
@@ -234,6 +279,7 @@ def _render_inventory(reports: list[dict]) -> None:
 
 def _render_findings(reports: list[dict]) -> None:
     st.title("Security Findings")
+    st.caption("Filter findings, inspect evidence, and review recommended remediation")
     if not reports:
         st.info("No reports are available.")
         return
@@ -272,6 +318,7 @@ def _render_findings(reports: list[dict]) -> None:
 
 def _render_history(reports: list[dict]) -> None:
     st.title("Scan History")
+    st.caption("Report-to-report finding and inventory changes")
     if not reports:
         st.info("No reports are available.")
         return
@@ -281,18 +328,22 @@ def _render_history(reports: list[dict]) -> None:
         finding_changes = changes.get("findings", {})
         inventory_changes = changes.get("inventory", {})
         rows.append({
-            "Scanned at": report.get("report_generated_at", "Unknown"),
-            "Scan ID": report.get("scan_id", "Unknown"),
-            "Compared with": changes.get("compared_to_scan_id") or "First scan",
+            "Scanned at": _format_timestamp(report.get("report_generated_at")),
+            "Scan": str(report.get("scan_id", "Unknown"))[:8],
+            "Compared with": str(changes.get("compared_to_scan_id") or "First scan")[:8],
             "New findings": len(finding_changes.get("new", [])),
             "Resolved findings": len(finding_changes.get("resolved", [])),
             "Persistent findings": len(finding_changes.get("persistent", [])),
             "Device changes": sum(len(inventory_changes.get(key, [])) for key in ("newly_detected", "no_longer_detected", "changed")),
         })
-    _show_table(rows)
+        _show_table(rows, numeric_columns=("New findings", "Resolved findings", "Persistent findings", "Device changes"))
 
     selected_index = st.selectbox("Inspect scan changes", range(len(reports)), format_func=lambda index: _report_label(reports[index]))
     changes = _change_detection(reports[selected_index])
+    st.caption(
+        f"Full scan ID: {reports[selected_index].get('scan_id', 'Unknown')}  |  "
+        f"Compared with: {changes.get('compared_to_scan_id') or 'No previous scan'}"
+    )
     if not changes:
         st.info("This report does not contain change-detection data.")
         return
@@ -310,6 +361,7 @@ def _render_history(reports: list[dict]) -> None:
 
 def _render_baseline(reports: list[dict]) -> None:
     st.title("Security Baseline")
+    st.caption("Configuration checks based on collected scanner evidence")
     if not reports:
         st.info("No reports are available.")
         return
@@ -322,7 +374,8 @@ def _render_baseline(reports: list[dict]) -> None:
     summary = baseline.get("summary", {})
     columns = st.columns(3)
     for column, status in zip(columns, ("PASS", "FAIL", "UNKNOWN")):
-        column.metric(status, summary.get(status, 0))
+        tone = {"PASS": "pass", "FAIL": "fail", "UNKNOWN": "unknown"}[status]
+        column.markdown(metric_card(status, summary.get(status, 0), tone), unsafe_allow_html=True)
     statuses = sorted({str(item.get("status", "UNKNOWN")) for item in checks if isinstance(item, dict)})
     categories = sorted({str(item.get("category", "Unknown")) for item in checks if isinstance(item, dict)})
     left, right = st.columns(2)
@@ -350,11 +403,13 @@ def _render_baseline(reports: list[dict]) -> None:
 
 def _render_reports(reports: list[dict]) -> None:
     st.title("Reports")
+    st.caption("Browse and download saved JSON assessment reports")
     if not reports:
         st.info("No JSON reports were found in the reports directory.")
         return
     index = st.selectbox("Select report", range(len(reports)), format_func=lambda value: _report_label(reports[value]))
     report = reports[index]
+    st.caption(f"Full scan ID: {report.get('scan_id', 'Unknown')}")
     filename_id = "".join(
         character if character.isalnum() or character in "-_" else "_"
         for character in str(report.get("scan_id", "scan-report"))
@@ -372,22 +427,12 @@ def _render_reports(reports: list[dict]) -> None:
 
 def main() -> None:
     st.set_page_config(page_title="IoT Security Scanner", layout="wide", initial_sidebar_state="expanded")
-    st.markdown(
-        """
-        <style>
-        .stApp { background: #f7f8fa; color: #17212b; }
-        [data-testid="stSidebar"] { background: #eef1f4; border-right: 1px solid #d8dee5; }
-        [data-testid="stMetric"] { background: #ffffff; border: 1px solid #dce2e8; padding: 0.8rem 1rem; border-radius: 0.35rem; }
-        h1, h2, h3 { color: #17212b; }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
+    apply_theme()
 
     with st.sidebar:
         st.title("IoT Security Scanner")
+        st.caption("LOCAL LAB | SECURITY MONITORING")
         page = st.radio("Navigation", PAGES, label_visibility="collapsed")
-        st.divider()
         if st.button("Run new scan", type="primary", use_container_width=True):
             with st.spinner("Running the existing local scanner..."):
                 _run_scan()
