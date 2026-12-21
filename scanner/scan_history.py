@@ -4,6 +4,8 @@ import json
 import re
 from pathlib import Path
 
+from scanner.time_utils import timestamp_sort_key
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_HISTORY_DIR = ROOT / "reports" / "history"
 _SAFE_SCAN_ID = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -247,7 +249,7 @@ def _previous_report(history_dir: Path, current_scan_id: str) -> dict | None:
         report = _load_history(path)
         if report and report.get("scan_id") != current_scan_id:
             reports.append(report)
-    reports.sort(key=lambda item: str(item.get("report_generated_at", "")))
+    reports.sort(key=lambda item: timestamp_sort_key(item.get("report_generated_at")))
     return reports[-1] if reports else None
 
 

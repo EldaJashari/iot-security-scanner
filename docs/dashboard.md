@@ -44,6 +44,8 @@ On Kali, use `python3` if `python` is not configured. Start the dashboard from t
 streamlit run dashboard/app.py
 ```
 
-The **Run new scan** button launches the existing `main.py` with the same Python interpreter running Streamlit. Reports are loaded dynamically from `reports/`; no sample scan data is bundled into the interface. The scanner and simulated services use the local lab targets.
+The **Run new scan** button calls the same reusable scan workflow used by `python main.py`. It shows scan progress, saves the JSON report and change history, then refreshes the dashboard. Reports are loaded dynamically from `reports/`; no sample scan data is bundled into the interface. The scanner and simulated services use the local lab targets.
+
+Timestamps are stored in UTC and displayed in `Europe/Belgrade` local time, including automatic CET/CEST changes. The `tzdata` Python dependency supplies timezone data on Windows and other systems without an IANA timezone database. If local timezone data cannot be loaded, timestamps remain viewable in UTC and the display identifies the fallback.
 
 If the dashboard reports no JSON reports, run a scan with the local lab services available or select **Run new scan**. Malformed report files are skipped and counted on screen.

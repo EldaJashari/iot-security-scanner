@@ -1,9 +1,7 @@
 """Streamlit dashboard for viewing generated IoT security scan reports."""
 
 import json
-import subprocess
 import sys
-from datetime import datetime, timezone
 from pathlib import Path
 
 import streamlit as st
@@ -13,9 +11,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from dashboard.theme import apply_theme, metric_card
+from scanner import time_utils
+from main import ScanAlreadyRunningError, run_scan
 
 REPORTS_DIR = ROOT / "reports"
-MAIN_SCRIPT = ROOT / "main.py"
 PAGES = (
     "Dashboard",
     "Device Inventory",
@@ -55,7 +54,7 @@ def load_reports(reports_dir: Path = REPORTS_DIR) -> tuple[list[dict], int]:
             unique[key] = (priority, report)
 
     reports = [entry[1] for entry in unique.values()]
-    reports.sort(key=lambda report: str(report.get("report_generated_at", "")), reverse=True)
+    reports.sort(key=lambda report: time_utils.timestamp_sort_key(report.get("report_generated_at")), reverse=True)
     return reports, invalid_count
 
 
@@ -103,15 +102,7 @@ def _report_label(report: dict) -> str:
 
 
 def _format_timestamp(value) -> str:
-    if not isinstance(value, str) or not value:
-        return "Unknown time"
-    try:
-        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if timestamp.tzinfo is None:
-            timestamp = timestamp.replace(tzinfo=timezone.utc)
-        return timestamp.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    except ValueError:
-        return value
+    return time_utils.format_local_timestamp(value)
 
 
 def _public_report(report: dict) -> dict:
@@ -150,37 +141,34 @@ def _severity_rows(report: dict) -> list[dict]:
     return [{"Severity": level, "Findings": int(summary.get(level, 0) or 0)} for level in SEVERITIES]
 
 
-def _run_scan() -> None:
+def _run_scan(status, session_state=None, scan_callable=None) -> None:
+    state = st.session_state if session_state is None else session_state
+    scanner = run_scan if scan_callable is None else scan_callable
+    if state.get("scan_in_progress"):
+        return
+    state["scan_in_progress"] = True
     try:
-        result = subprocess.run(
-            [sys.executable, str(MAIN_SCRIPT)],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=300,
-            check=False,
-        )
-        st.session_state["scan_run_result"] = {
-            "ok": result.returncode == 0,
-            "returncode": result.returncode,
-            "stdout": result.stdout,
-            "stderr": result.stderr,
+        report = scanner(progress_callback=lambda message: status.update(label=message, state="running"))
+        if not isinstance(report, dict) or not report.get("scan_id") or not report.get("report_path"):
+            raise RuntimeError("The scanner did not return a completed, saved report.")
+        state["scan_run_result"] = {
+            "ok": True,
+            "report_path": report.get("report_path"),
         }
-    except subprocess.TimeoutExpired as exc:
-        st.session_state["scan_run_result"] = {
+        status.update(label="Scan completed; reports refreshed.", state="complete")
+    except Exception as exc:
+        message = str(exc)
+        if "Nmap is not installed or not in PATH" in message:
+            message = "Nmap is unavailable. Install Nmap and add it to PATH before running a scan. No report or scan history was saved."
+        elif isinstance(exc, ScanAlreadyRunningError):
+            message = str(exc)
+        state["scan_run_result"] = {
             "ok": False,
-            "returncode": None,
-            "stdout": exc.stdout or "",
-            "stderr": "The scan exceeded the five-minute dashboard timeout.",
+            "stderr": message,
         }
-    except OSError as exc:
-        st.session_state["scan_run_result"] = {
-            "ok": False,
-            "returncode": None,
-            "stdout": "",
-            "stderr": str(exc),
-        }
-    st.rerun()
+        status.update(label="Scan failed.", state="error")
+    finally:
+        state["scan_in_progress"] = False
 
 
 def _render_run_status() -> None:
@@ -190,8 +178,8 @@ def _render_run_status() -> None:
     if result["ok"]:
         st.sidebar.success("Scan completed. Reports reloaded.")
     else:
-        st.sidebar.error(f"Scan failed (return code: {result['returncode']}).")
-        details = "\n".join(part for part in (result.get("stderr"), result.get("stdout")) if part)
+        st.sidebar.error("Scan failed.")
+        details = result.get("stderr", "")
         if details:
             with st.sidebar.expander("Scan output"):
                 st.code(details)
@@ -433,9 +421,10 @@ def main() -> None:
         st.title("IoT Security Scanner")
         st.caption("LOCAL LAB | SECURITY MONITORING")
         page = st.radio("Navigation", PAGES, label_visibility="collapsed")
-        if st.button("Run new scan", type="primary", use_container_width=True):
-            with st.spinner("Running the existing local scanner..."):
-                _run_scan()
+        if st.button("Run new scan", type="primary", use_container_width=True, disabled=st.session_state.get("scan_in_progress", False)):
+            with st.status("Starting local scan...", expanded=True) as status:
+                _run_scan(status)
+            st.rerun()
         _render_run_status()
 
     reports, invalid_count = load_reports()

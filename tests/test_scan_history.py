@@ -69,6 +69,18 @@ def _report(scan_id, findings=None, devices=None, evidence=None, timestamp=None)
 
 
 class TestScanHistory(unittest.TestCase):
+    def test_previous_report_ordering_handles_legacy_and_offset_timestamps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            history_dir = Path(tmp)
+            older = _report("scan-1", timestamp="2026-01-01T02:00:00+02:00")
+            latest = _report("scan-2", timestamp="2026-01-01T01:00:00")
+            for report in (older, latest):
+                (history_dir / f"{report['scan_id']}.json").write_text(
+                    json.dumps(report), encoding="utf-8"
+                )
+            previous = scan_history._previous_report(history_dir, "scan-3")
+            self.assertEqual(previous["scan_id"], "scan-2")
+
     def test_new_resolved_and_persistent_findings(self):
         previous = _report(
             "scan-1",

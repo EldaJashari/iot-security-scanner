@@ -2,6 +2,8 @@ from scanner import device_fingerprinting
 from scanner import baseline_checker
 """Main entry point for the IoT Security Scanner."""
 
+import threading
+
 from scanner import http_scanner
 from scanner import mqtt_scanner
 from scanner import network_scanner
@@ -10,22 +12,40 @@ from scanner import report_generator
 from scanner import scan_history
 
 
-def run_full_scan():
+class ScanAlreadyRunningError(RuntimeError):
+    """Raised when another scan is already executing in this process."""
+
+
+_SCAN_LOCK = threading.Lock()
+
+
+def _run_scan_workflow(progress_callback=None):
+    """Run the complete scan workflow and return the saved report data.
+
+    ``progress_callback`` is an optional callable receiving short status text.
+    """
+    def progress(message):
+        if progress_callback is not None:
+            progress_callback(message)
+
     print("\n" + "=" * 55)
     print("          IoT SECURITY SCANNER")
     print("=" * 55)
 
     # 1. Network discovery
+    progress("Discovering local network services")
     print("\n[1/4] Running Network Scanner...")
     network_results = network_scanner.scan_network()
     network_scanner.print_summary(network_results)
 
     # 2. HTTP security checks
+    progress("Checking HTTP device endpoints")
     print("\n[2/4] Running HTTP Scanner...")
     http_results = http_scanner.scan_all_devices()
     http_scanner.print_summary(http_results)
 
     # 3. MQTT security checks
+    progress("Checking MQTT broker security")
     print("\n[3/4] Running MQTT Scanner...")
     # The lab sensor publishes every five seconds; observe long enough to catch
     # a normal telemetry interval without creating another broker connection.
@@ -43,6 +63,7 @@ def run_full_scan():
     baseline_checker.print_baseline(baseline)
 
     # 4. Combine and classify security findings
+    progress("Analyzing findings and recording scan history")
     print("\n[4/4] Analyzing security findings...")
 
     all_findings = []
@@ -99,6 +120,7 @@ def run_full_scan():
     report = scan_history.record_scan(report)
 
     report_path = report_generator.save_report(report)
+    report["report_path"] = str(report_path)
 
     print("\n" + "=" * 55)
     print("              FINAL SCAN SUMMARY")
@@ -113,6 +135,21 @@ def run_full_scan():
     print("=" * 55)
 
     return report
+
+
+def run_scan(progress_callback=None):
+    """Run one scan at a time, shared by the CLI and dashboard."""
+    if not _SCAN_LOCK.acquire(blocking=False):
+        raise ScanAlreadyRunningError("A scan is already running. Wait for it to finish before starting another.")
+    try:
+        return _run_scan_workflow(progress_callback=progress_callback)
+    finally:
+        _SCAN_LOCK.release()
+
+
+def run_full_scan():
+    """Backward-compatible CLI entry point for the complete scan."""
+    return run_scan()
 
 
 if __name__ == "__main__":
