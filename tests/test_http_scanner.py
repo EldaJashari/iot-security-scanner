@@ -52,6 +52,14 @@ class TestHttpScanner(unittest.TestCase):
         self.assertIn('unauthenticated_sensitive_endpoint', types)
         self.assertIn('missing_security_headers', types)
 
+    def test_http_404_does_not_report_missing_security_headers_for_missing_endpoint(self):
+        findings = http_scanner.build_findings([{
+            "path": "/missing", "reachable": True, "status_code": 404,
+            "unauthenticated_access": False,
+            "missing_security_headers": http_scanner.SECURITY_HEADERS.copy(),
+        }])
+        self.assertEqual(findings, [])
+
     def test_scan_all_devices_handles_unreachable_target_gracefully(self):
         targets = [
             {

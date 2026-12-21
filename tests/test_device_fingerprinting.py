@@ -82,6 +82,44 @@ class TestDeviceFingerprinting(unittest.TestCase):
         self.assertEqual(sensor["status"], "Available")
         self.assertEqual(sensor["associated_device"], "MQTT Broker (127.0.0.1:1883)")
 
+    def test_sensor_association_uses_dynamic_mqtt_endpoint_when_available(self):
+        mqtt = _mqtt_results(_telemetry())
+        mqtt.update({"host": "10.20.0.9", "port": 2883})
+        inventory = device_fingerprinting.identify_devices(_network_results(), mqtt)
+        self.assertEqual(
+            inventory["devices"][-1]["associated_device"],
+            "MQTT Broker (10.20.0.9:2883)",
+        )
+
+    def test_sensor_ip_matches_exact_docker_identity_and_stays_separate_from_broker(self):
+        inventory = device_fingerprinting.identify_devices(
+            _network_results(), _mqtt_results(_telemetry()),
+            device_endpoints=[
+                {"device_id": "smart-sensor-01", "ip_address": "10.30.0.7"},
+                {"device_id": "mqtt-broker", "ip_address": "10.30.0.8"},
+            ],
+        )
+        sensor = next(d for d in inventory["devices"] if d["device_name"] == "Smart Sensor")
+        broker = next(d for d in inventory["devices"] if d["device_name"] == "MQTT Broker")
+        self.assertEqual(sensor["ip_address"], "10.30.0.7")
+        self.assertIsNone(sensor["port"])
+        self.assertEqual(broker["ip_address"], "127.0.0.1")
+        self.assertEqual(broker["port"], 1883)
+
+    def test_sensor_ip_is_null_for_mismatched_missing_or_ambiguous_labels(self):
+        cases = (
+            [{"device_id": "other", "ip_address": "10.30.0.7"}],
+            [],
+            [{"device_id": "smart-sensor-01", "ip_address": "10.30.0.7"},
+             {"device_id": "smart-sensor-01", "ip_address": "10.30.0.8"}],
+        )
+        for endpoints in cases:
+            with self.subTest(endpoints=endpoints):
+                inventory = device_fingerprinting.identify_devices(
+                    _network_results(), _mqtt_results(_telemetry()), device_endpoints=endpoints
+                )
+                self.assertIsNone(inventory["devices"][-1]["ip_address"])
+
     def test_invalid_json_is_not_detected(self):
         inventory = device_fingerprinting.identify_devices(
             _network_results(), _mqtt_results("{not json")

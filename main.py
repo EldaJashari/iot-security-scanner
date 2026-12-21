@@ -3,6 +3,7 @@ from scanner import baseline_checker
 """Main entry point for the IoT Security Scanner."""
 
 import threading
+import os
 
 from scanner import http_scanner
 from scanner import mqtt_scanner
@@ -10,6 +11,25 @@ from scanner import network_scanner
 from scanner import risk_analyzer
 from scanner import report_generator
 from scanner import scan_history
+from scanner import container_probe
+
+
+def _service_targets(network_results):
+    """Build protocol checks from Nmap-confirmed endpoint/service evidence."""
+    http_targets = []
+    broker = None
+    for item in network_results.get("open_ports", []):
+        service = item.get("service", {})
+        host, port = item.get("target", network_results["target"]), item["port"]
+        name = (service.get("name") or "").lower()
+        if host and (port == 1883 or "mqtt" in name):
+            broker = (host, port)
+        if name in ("http", "https", "http-proxy") or port in (8080, 8081):
+            profile = device_fingerprinting.DEVICE_PROFILES.get(port, {})
+            hinted_name = profile.get("device_name", "Discovered HTTP Device")
+            http_targets.append({"name": hinted_name, "base_url": f"http://{host}:{port}",
+                                 "endpoints": ["/", "/status", "/config", "/devices", "/snapshot"]})
+    return http_targets, broker
 
 
 class ScanAlreadyRunningError(RuntimeError):
@@ -35,13 +55,22 @@ def _run_scan_workflow(progress_callback=None):
     # 1. Network discovery
     progress("Discovering local network services")
     print("\n[1/4] Running Network Scanner...")
-    network_results = network_scanner.scan_network()
+    # Container launches carry authoritative metadata from the host-side Docker
+    # inspector. Direct legacy local use stays confined to loopback.
+    dynamic_lab = bool(os.environ.get("IOT_LAB_SUBNET") and os.environ.get("IOT_LAB_ADDRESSES"))
+    if dynamic_lab:
+        subnet, addresses, device_endpoints = container_probe.validate_runtime_network()
+        network_results = network_scanner.scan_network(subnet=str(subnet), addresses=addresses)
+    else:
+        device_endpoints = ()
+        network_results = network_scanner.scan_network()
     network_scanner.print_summary(network_results)
 
     # 2. HTTP security checks
     progress("Checking HTTP device endpoints")
     print("\n[2/4] Running HTTP Scanner...")
-    http_results = http_scanner.scan_all_devices()
+    http_targets, broker = _service_targets(network_results)
+    http_results = http_scanner.scan_all_devices(targets=http_targets)
     http_scanner.print_summary(http_results)
 
     # 3. MQTT security checks
@@ -49,12 +78,21 @@ def _run_scan_workflow(progress_callback=None):
     print("\n[3/4] Running MQTT Scanner...")
     # The lab sensor publishes every five seconds; observe long enough to catch
     # a normal telemetry interval without creating another broker connection.
-    mqtt_results = mqtt_scanner.scan_mqtt_broker(listen_seconds=6)
+    if broker:
+        mqtt_results = mqtt_scanner.scan_mqtt_broker(
+            host=broker[0], port=broker[1], listen_seconds=6,
+        )
+    elif dynamic_lab:
+        mqtt_results = {"target_name": "MQTT Broker", "host": "not-discovered",
+                        "port": mqtt_scanner.DEFAULT_PORT, "reachable": False,
+                        "checks": {}, "findings": [], "error": "No MQTT broker service was discovered."}
+    else:
+        mqtt_results = mqtt_scanner.scan_mqtt_broker(listen_seconds=6)
     mqtt_scanner.print_summary(mqtt_results)
 
     # Reuse the MQTT scanner's bounded sensor-topic capture for inventory.
     inventory = device_fingerprinting.identify_devices(
-        network_results, mqtt_results, http_results
+        network_results, mqtt_results, http_results, device_endpoints
     )
     device_fingerprinting.print_inventory(inventory)
 
@@ -99,7 +137,8 @@ def _run_scan_workflow(progress_callback=None):
             for device in http_results
         ],
         "mqtt": {
-            "target": f"{mqtt_results['host']}:{mqtt_results['port']}",
+            "target": (f"{mqtt_results['host']}:{mqtt_results['port']}"
+                       if mqtt_results.get("host") else "not-discovered"),
             "reachable": mqtt_results["reachable"],
         },
         "inventory": inventory,
@@ -153,4 +192,5 @@ def run_full_scan():
 
 
 if __name__ == "__main__":
-    run_full_scan()
+    import json
+    print(json.dumps(run_full_scan(), sort_keys=True))

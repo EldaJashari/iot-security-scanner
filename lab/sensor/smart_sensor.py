@@ -1,12 +1,13 @@
 ﻿import json
 import random
+import os
 import time
 from datetime import datetime, timezone
 
 import paho.mqtt.client as mqtt
 
-BROKER = "127.0.0.1"
-PORT = 1883
+BROKER = os.environ.get("MQTT_BROKER", "127.0.0.1")
+PORT = int(os.environ.get("MQTT_PORT", "1883"))
 TOPIC = "iot/sensor/data"
 DEVICE_ID = "smart-sensor-01"
 

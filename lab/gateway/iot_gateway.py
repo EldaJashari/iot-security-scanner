@@ -1,18 +1,21 @@
 
 import json
+import os
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from datetime import datetime, timezone
 
-HOST = "127.0.0.1"
+HOST = "0.0.0.0"
 PORT = 8081
+MQTT_BROKER = os.environ.get("MQTT_BROKER", "mosquitto")
+MQTT_PORT = int(os.environ.get("MQTT_PORT", "1883"))
 
 GATEWAY_INFO = {
     "device_id": "iot-gateway-01",
     "device_name": "Simulated IoT Gateway",
     "firmware_version": "1.0.0",
     "authentication_required": False,
-    "mqtt_broker": "127.0.0.1",
-    "mqtt_port": 1883
+    "mqtt_broker": MQTT_BROKER,
+    "mqtt_port": MQTT_PORT
 }
 
 CONNECTED_DEVICES = [

@@ -3,12 +3,68 @@ services:
     image: eclipse-mosquitto:2
     container_name: iot-mosquitto
     restart: unless-stopped
-    ports:
-      - "127.0.0.1:1883:1883"
     volumes:
       - ./lab/mosquitto/config:/mosquitto/config:ro
       - mosquitto_data:/mosquitto/data
     mem_limit: 128m
+    networks:
+      - iot_lab
+
+  smart-sensor:
+    build:
+      context: .
+      dockerfile: lab/Dockerfile
+    command: ["python", "lab/sensor/smart_sensor.py"]
+    environment:
+      MQTT_BROKER: mosquitto
+      MQTT_PORT: "1883"
+    depends_on:
+      - mosquitto
+    mem_limit: 64m
+    networks:
+      - iot_lab
+    labels:
+      iot.device_id: smart-sensor-01
+
+  ip-camera:
+    build:
+      context: .
+      dockerfile: lab/Dockerfile
+    command: ["python", "lab/camera/iot_camera.py"]
+    mem_limit: 32m
+    networks:
+      - iot_lab
+
+  iot-gateway:
+    build:
+      context: .
+      dockerfile: lab/Dockerfile
+    command: ["python", "lab/gateway/iot_gateway.py"]
+    environment:
+      MQTT_BROKER: mosquitto
+      MQTT_PORT: "1883"
+    mem_limit: 32m
+    networks:
+      - iot_lab
+
+  scanner:
+    profiles:
+      - tools
+    build:
+      context: .
+      dockerfile: scanner/Dockerfile
+    working_dir: /app
+    volumes:
+      - ./reports:/app/reports
+    mem_limit: 256m
+    networks:
+      - iot_lab
+
+networks:
+  iot_lab:
+    name: iot-security-lab
+    driver: bridge
+    internal: true
 
 volumes:
   mosquitto_data:

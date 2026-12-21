@@ -1,0 +1,217 @@
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scanner import docker_launcher
+from scanner import container_probe
+
+
+def _network(**overrides):
+    metadata = {
+        "Name": "iot-security-lab",
+        "Id": "network-id",
+        "Driver": "bridge",
+        "Internal": True,
+        "IPAM": {"Config": [{"Subnet": "192.0.2.0/28"}]},
+        "Containers": {
+            "container-b": {"ContainerID": "id-b", "IPv4Address": "192.0.2.3/28"},
+            "container-a": {"ContainerID": "id-a", "IPv4Address": "192.0.2.2/28"},
+        },
+    }
+    metadata.update(overrides)
+    return metadata
+
+
+class TestNetworkMetadataValidation(unittest.TestCase):
+    def test_extracts_dynamic_subnet_and_sorted_connected_addresses(self):
+        network = docker_launcher.validate_network_metadata(_network())
+        self.assertEqual(network.name, "iot-security-lab")
+        self.assertEqual(network.subnet, "192.0.2.0/28")
+        self.assertEqual(network.addresses, ("192.0.2.2", "192.0.2.3"))
+
+    def test_endpoint_metadata_keeps_container_ids_for_later_label_lookup(self):
+        network = docker_launcher.validate_network_metadata(_network())
+        self.assertEqual(network.addresses, ("192.0.2.2", "192.0.2.3"))
+        self.assertEqual(set(_network()["Containers"][name]["ContainerID"] for name in ("container-a", "container-b")),
+                         {"id-a", "id-b"})
+
+    def test_rejects_wrong_network_name(self):
+        with self.assertRaisesRegex(docker_launcher.DockerNetworkValidationError, "Expected Docker network"):
+            docker_launcher.validate_network_metadata(_network(Name="bridge"))
+
+    def test_rejects_non_bridge_or_non_internal_network(self):
+        for changes in ({"Driver": "overlay"}, {"Internal": False}):
+            with self.subTest(changes=changes), self.assertRaises(docker_launcher.DockerNetworkValidationError):
+                docker_launcher.validate_network_metadata(_network(**changes))
+
+    def test_rejects_missing_or_ambiguous_ipv4_subnet(self):
+        for configs in ([], [{"Subnet": "192.0.2.0/28"}, {"Subnet": "198.51.100.0/24"}]):
+            with self.subTest(configs=configs), self.assertRaises(docker_launcher.DockerNetworkValidationError):
+                docker_launcher.validate_network_metadata(_network(IPAM={"Config": configs}))
+
+    def test_rejects_endpoint_outside_subnet_or_without_ipv4(self):
+        cases = (
+            {"container": {"IPv4Address": "198.51.100.8/24"}},
+            {"container": {"IPv4Address": ""}},
+            {"container": {"IPv4Address": "2001:db8::1/64"}},
+        )
+        for containers in cases:
+            with self.subTest(containers=containers), self.assertRaises(docker_launcher.DockerNetworkValidationError):
+                docker_launcher.validate_network_metadata(_network(Containers=containers))
+
+    def test_rejects_empty_endpoint_list(self):
+        with self.assertRaisesRegex(docker_launcher.DockerNetworkValidationError, "No connected containers"):
+            docker_launcher.validate_network_metadata(_network(Containers={}))
+
+
+class TestDockerInspection(unittest.TestCase):
+    @patch.object(docker_launcher.subprocess, "run")
+    def test_inspects_exact_named_network_and_parses_metadata(self, run):
+        run.side_effect = [
+            Mock(returncode=0, stdout=json.dumps([_network()]), stderr=""),
+            Mock(returncode=0, stdout=json.dumps([
+                {"Id": "id-a", "Config": {"Labels": {"iot.device_id": "smart-sensor-01"}}},
+                {"Id": "id-b", "Config": {"Labels": {}}},
+            ]), stderr=""),
+        ]
+        result = docker_launcher.inspect_lab_network()
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[0].args[0], ["docker", "network", "inspect", "iot-security-lab"])
+        self.assertEqual(result.subnet, "192.0.2.0/28")
+        self.assertEqual(result.device_endpoints, ({"device_id": "smart-sensor-01", "ip_address": "192.0.2.2"},))
+
+    @patch.object(docker_launcher.subprocess, "run")
+    def test_missing_container_labels_do_not_create_identity_endpoints(self, run):
+        run.side_effect = [
+            Mock(returncode=0, stdout=json.dumps([_network()]), stderr=""),
+            Mock(returncode=0, stdout=json.dumps([
+                {"Id": "id-a", "Config": {"Labels": {}}},
+                {"Id": "id-b", "Config": {"Labels": {"iot.device_id": "other-device"}}},
+            ]), stderr=""),
+        ]
+        result = docker_launcher.inspect_lab_network()
+        self.assertEqual(result.device_endpoints, ({"device_id": "other-device", "ip_address": "192.0.2.3"},))
+
+    @patch.object(docker_launcher.subprocess, "run")
+    def test_reports_docker_inspection_failure(self, run):
+        run.return_value = Mock(returncode=1, stdout="", stderr="network not found")
+        with self.assertRaisesRegex(RuntimeError, "network not found"):
+            docker_launcher.inspect_lab_network()
+
+
+class TestContainerRuntimeValidation(unittest.TestCase):
+    @patch.object(container_probe.subprocess, "run")
+    def test_checks_container_interface_and_route_against_launcher_metadata(self, run):
+        run.side_effect = [
+            Mock(stdout=json.dumps([{
+                "ifname": "eth0",
+                "addr_info": [{"family": "inet", "local": "192.0.2.5", "prefixlen": 28}],
+            }])),
+            Mock(stdout=json.dumps([{"dst": "192.0.2.0/28", "dev": "eth0"}])),
+        ]
+        metadata = {
+            "IOT_LAB_NETWORK_NAME": "iot-security-lab",
+            "IOT_LAB_NETWORK_ID": "network-id",
+            "IOT_LAB_INTERNAL": "true",
+            "IOT_LAB_SUBNET": "192.0.2.0/28",
+            "IOT_LAB_ADDRESSES": '["192.0.2.2", "192.0.2.3"]',
+            "IOT_LAB_DEVICE_ENDPOINTS": '[{"device_id":"smart-sensor-01","ip_address":"192.0.2.2"}]',
+        }
+        with patch.dict("os.environ", metadata, clear=False):
+            subnet, addresses, endpoints = container_probe.validate_runtime_network()
+        self.assertEqual(str(subnet), "192.0.2.0/28")
+        self.assertEqual(addresses, ("192.0.2.2", "192.0.2.3"))
+        self.assertEqual(endpoints[0]["device_id"], "smart-sensor-01")
+        self.assertEqual(run.call_count, 2)
+
+    @patch.object(container_probe.subprocess, "run")
+    def test_rejects_out_of_subnet_address_before_interface_probe(self, run):
+        metadata = {
+            "IOT_LAB_NETWORK_NAME": "iot-security-lab",
+            "IOT_LAB_NETWORK_ID": "network-id",
+            "IOT_LAB_INTERNAL": "true",
+            "IOT_LAB_SUBNET": "192.0.2.0/28",
+            "IOT_LAB_ADDRESSES": '["198.51.100.4"]',
+            "IOT_LAB_DEVICE_ENDPOINTS": "[]",
+        }
+        with patch.dict("os.environ", metadata, clear=False):
+            with self.assertRaisesRegex(RuntimeError, "outside the validated lab subnet"):
+                container_probe.validate_runtime_network()
+        run.assert_not_called()
+
+    @patch.object(container_probe.socket, "create_connection")
+    def test_probes_only_configured_lab_addresses_and_expected_service_ports(self, connect):
+        result = container_probe.probe_services(("192.0.2.2", "192.0.2.3"))
+        self.assertEqual(len(result["connections"]), 6)
+        self.assertEqual(connect.call_count, 6)
+        self.assertEqual(
+            {call.args[0] for call in connect.call_args_list},
+            {(address, port) for address in ("192.0.2.2", "192.0.2.3") for port in (1883, 8080, 8081)},
+        )
+
+    @patch.object(container_probe.socket, "create_connection")
+    def test_requires_each_existing_service_port_to_respond(self, connect):
+        connect.side_effect = [OSError("closed")] * 3
+        with self.assertRaisesRegex(RuntimeError, "expected TCP port 1883"):
+            container_probe.probe_services(("192.0.2.2",))
+
+
+class TestOnDemandComposeLaunch(unittest.TestCase):
+    @patch.object(docker_launcher, "_run_compose")
+    @patch.object(docker_launcher, "inspect_lab_network")
+    def test_builds_runs_and_confirms_persisted_container_result(self, inspect, run_compose):
+        inspect.return_value = docker_launcher.LabNetwork(
+            name="iot-security-lab",
+            network_id="network-id",
+            subnet="192.0.2.0/28",
+            addresses=("192.0.2.2", "192.0.2.3"),
+        )
+        result_data = {
+            "network": "iot-security-lab",
+            "subnet": "192.0.2.0/28",
+            "connected_addresses": ["192.0.2.2", "192.0.2.3"],
+            "connections": [],
+        }
+        with patch.object(docker_launcher, "REPORTS_DIR", ROOT / "reports" / ".stage2-test") as report_dir:
+            report_dir.mkdir(parents=True, exist_ok=True)
+
+            def compose_side_effect(command, timeout):
+                if "run" not in command:
+                    return Mock(stdout="", stderr="", returncode=0)
+                marker_arg = next(item for item in command if item.startswith("IOT_SCANNER_MARKER="))
+                marker_name = marker_arg.split("=", 1)[1]
+                (report_dir / marker_name).write_text(json.dumps(result_data), encoding="utf-8")
+                return Mock(stdout=json.dumps(result_data) + "\n", stderr="", returncode=0)
+
+            run_compose.side_effect = compose_side_effect
+            try:
+                result = docker_launcher.run_container_validation()
+            finally:
+                for path in report_dir.iterdir():
+                    path.unlink()
+                report_dir.rmdir()
+
+        self.assertEqual(result, result_data)
+        self.assertEqual(run_compose.call_count, 2)
+        self.assertIn("build", run_compose.call_args_list[0].args[0])
+        run_command = run_compose.call_args_list[1].args[0]
+        self.assertIn("--rm", run_command)
+        self.assertIn("--no-deps", run_command)
+        self.assertTrue(any(item.startswith("IOT_LAB_DEVICE_ENDPOINTS=") for item in run_command))
+        self.assertEqual(run_command[-1], "scanner")
+
+    @patch.object(docker_launcher.subprocess, "run")
+    def test_rejects_malformed_docker_json(self, run):
+        run.return_value = Mock(returncode=0, stdout="not json", stderr="")
+        with self.assertRaisesRegex(docker_launcher.DockerNetworkValidationError, "malformed"):
+            docker_launcher.inspect_lab_network()
+
+
+if __name__ == "__main__":
+    unittest.main()

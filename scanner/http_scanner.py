@@ -110,7 +110,9 @@ def build_findings(endpoint_results: list[dict]) -> list[dict]:
                 "endpoint": r["path"],
                 "detail": f"Endpoint {r['path']} returned HTTP 200 without authentication.",
             })
-        if r.get("reachable") and r.get("missing_security_headers"):
+        status = r.get("status_code")
+        successful_response = status is None or 200 <= status < 400
+        if r.get("reachable") and successful_response and r.get("missing_security_headers"):
             findings.append({
                 "severity": "LOW",
                 "type": "missing_security_headers",

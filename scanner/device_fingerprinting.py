@@ -5,7 +5,7 @@ import math
 from datetime import datetime, timezone
 
 
-LOCAL_TARGET = "127.0.0.1"
+LOCAL_TARGET = "127.0.0.1"  # Legacy fallback for direct isolated use.
 SENSOR_TOPIC = "iot/sensor/data"
 
 DEVICE_PROFILES = {
@@ -73,7 +73,8 @@ def _is_finite_number(value) -> bool:
         return False
 
 
-def _sensor_from_mqtt_results(mqtt_results: dict | None) -> dict:
+def _sensor_from_mqtt_results(mqtt_results: dict | None, network_results: dict | None = None,
+                              device_endpoints=()) -> dict:
     """Build the sensor inventory row from the MQTT scanner's bounded capture."""
     sample_message = None
     checks = mqtt_results.get("checks", {}) if isinstance(mqtt_results, dict) else {}
@@ -84,18 +85,41 @@ def _sensor_from_mqtt_results(mqtt_results: dict | None) -> dict:
 
     telemetry = _valid_sensor_telemetry(sample_message)
     available = telemetry is not None
+    # The newer MQTT scanner result carries the dynamic broker endpoint. Older
+    # telemetry fixtures omit it, so recover the association from Nmap evidence.
+    broker_host = mqtt_results.get("host") if isinstance(mqtt_results, dict) else None
+    broker_port = mqtt_results.get("port") if isinstance(mqtt_results, dict) else None
+    if broker_host is None or broker_port is None:
+        for port_info in (network_results or {}).get("open_ports", []):
+            service = port_info.get("service", {})
+            if port_info.get("port") == 1883 or "mqtt" in (service.get("name") or "").lower():
+                broker_host = broker_host or port_info.get("target") or (network_results or {}).get("target")
+                broker_port = broker_port or port_info.get("port")
+                break
+    associated_device = (
+        f"MQTT Broker ({broker_host}:{broker_port})"
+        if broker_host is not None and broker_port is not None
+        else "MQTT Broker"
+    )
+    sensor_ip = None
+    if available and isinstance(device_endpoints, (list, tuple)):
+        matches = [item.get("ip_address") for item in device_endpoints
+                   if isinstance(item, dict) and item.get("device_id") == telemetry["device_id"].strip()
+                   and isinstance(item.get("ip_address"), str)]
+        if len(matches) == 1:
+            sensor_ip = matches[0]
     return {
         "device_name": "Smart Sensor" if available else "Smart Sensor (not detected)",
         "device_type": "IoT Sensor",
         "device_id": telemetry["device_id"].strip() if available else None,
-        "ip_address": LOCAL_TARGET,
+        "ip_address": sensor_ip,
         "port": None,
         "protocol": "MQTT",
         "service": "MQTT client",
         "product": None,
         "version": None,
         "status": "Available" if available else "Not detected",
-        "associated_device": "MQTT Broker (127.0.0.1:1883)",
+        "associated_device": associated_device,
     }
 
 
@@ -103,15 +127,13 @@ def identify_devices(
     network_results: dict,
     mqtt_results: dict | None = None,
     http_results: list[dict] | None = None,
+    device_endpoints=(),
 ) -> dict:
     """Identify listening lab assets and the sensor from captured telemetry.
 
     ``mqtt_results`` is the existing MQTT scanner result. Reusing its sample
     avoids opening a second broker connection or publishing test telemetry.
     """
-    if network_results.get("target") != LOCAL_TARGET:
-        raise ValueError("Device inventory is restricted to 127.0.0.1.")
-
     http_device_ids = {
         result.get("target_name"): result.get("exposed_info", {}).get("device_id")
         for result in (http_results or [])
@@ -123,20 +145,29 @@ def identify_devices(
         port = port_info["port"]
         service = port_info["service"]
         profile = DEVICE_PROFILES.get(port)
+        host = port_info.get("target", network_results["target"])
+        http = next((row for row in (http_results or [])
+                     if row.get("base_url", "").startswith((f"http://{host}:{port}", f"https://{host}:{port}"))), None)
+        exposed = http.get("exposed_info", {}) if isinstance(http, dict) else {}
+        named = exposed.get("device_name")
+        if named:
+            profile = {"device_name": named, "device_type": named}
         inventory.append({
             "device_name": profile["device_name"] if profile else "Unknown Device",
             "device_type": profile["device_type"] if profile else "Unknown",
-            "device_id": http_device_ids.get(profile["device_name"]) if profile else None,
-            "ip_address": network_results["target"],
+            "device_id": exposed.get("device_id") or (http_device_ids.get(profile["device_name"]) if profile else None),
+            "ip_address": host,
             "port": port,
             "protocol": port_info["protocol"],
             "service": service["name"],
             "product": service.get("product"),
             "version": service.get("version"),
+            "banner": service.get("extrainfo"),
+            "http_metadata": exposed or None,
             "status": "Reachable",
         })
 
-    inventory.append(_sensor_from_mqtt_results(mqtt_results))
+    inventory.append(_sensor_from_mqtt_results(mqtt_results, network_results, device_endpoints))
     detected_devices = sum(device["status"] != "Not detected" for device in inventory)
     return {
         "scanned_at": datetime.now(timezone.utc).isoformat(),
