@@ -30,6 +30,7 @@ DEFAULT_TLS_PORT = 8883
 
 LAB_TOPICS = [
     "iot/sensor/data",
+    "iot/thermostat/smart-thermostat-01/data",
     "iot/security-test",
 ]
 

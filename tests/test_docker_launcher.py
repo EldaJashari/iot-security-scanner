@@ -1,5 +1,6 @@
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -21,8 +22,8 @@ def _network(**overrides):
         "Internal": True,
         "IPAM": {"Config": [{"Subnet": "192.0.2.0/28"}]},
         "Containers": {
-            "container-b": {"ContainerID": "id-b", "IPv4Address": "192.0.2.3/28"},
-            "container-a": {"ContainerID": "id-a", "IPv4Address": "192.0.2.2/28"},
+            "id-b": {"Name": "container-b", "IPv4Address": "192.0.2.3/28"},
+            "id-a": {"Name": "container-a", "IPv4Address": "192.0.2.2/28"},
         },
     }
     metadata.update(overrides)
@@ -39,8 +40,7 @@ class TestNetworkMetadataValidation(unittest.TestCase):
     def test_endpoint_metadata_keeps_container_ids_for_later_label_lookup(self):
         network = docker_launcher.validate_network_metadata(_network())
         self.assertEqual(network.addresses, ("192.0.2.2", "192.0.2.3"))
-        self.assertEqual(set(_network()["Containers"][name]["ContainerID"] for name in ("container-a", "container-b")),
-                         {"id-a", "id-b"})
+        self.assertEqual(set(_network()["Containers"]), {"id-a", "id-b"})
 
     def test_rejects_wrong_network_name(self):
         with self.assertRaisesRegex(docker_launcher.DockerNetworkValidationError, "Expected Docker network"):
@@ -208,6 +208,81 @@ class TestContainerRuntimeValidation(unittest.TestCase):
 
 
 class TestOnDemandComposeLaunch(unittest.TestCase):
+    @patch.object(docker_launcher, "_run_compose")
+    @patch.object(docker_launcher, "inspect_lab_network")
+    def test_scan_passes_dynamic_sensor_endpoint_and_returns_report_metadata(self, inspect, compose):
+        inspect.return_value = docker_launcher.LabNetwork(
+            name="iot-security-lab", network_id="network-id", subnet="192.0.2.0/28",
+            addresses=("192.0.2.2", "192.0.2.3", "192.0.2.5"),
+            device_endpoints=({"device_id": "smart-sensor-01", "ip_address": "192.0.2.5"},),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            report_path = Path(tmp) / "generated" / "scan.json"
+            report_path.parent.mkdir()
+            persisted = {"scan_id": "scan-1", "findings": [], "inventory": {
+                "devices": [{"device_name": "Smart Sensor", "device_id": "smart-sensor-01",
+                             "ip_address": "192.0.2.5", "protocol": "MQTT", "port": None},
+                            {"device_name": "MQTT Broker", "ip_address": "192.0.2.3",
+                             "protocol": "MQTT", "port": 1883}]}}
+            report = {**persisted, "report_path": "/app/reports/generated/scan.json"}
+            report_path.write_text(json.dumps(persisted), encoding="utf-8")
+            compose.side_effect = [Mock(stdout="", stderr="", returncode=0),
+                                   Mock(stdout="progress\n" + json.dumps(report) + "\n",
+                                        stderr="", returncode=0)]
+            with patch.object(docker_launcher, "REPORTS_DIR", Path(tmp)):
+                result = docker_launcher.run_container_scan()
+        command = compose.call_args_list[1].args[0]
+        endpoint_arg = next(item for item in command if item.startswith("IOT_LAB_DEVICE_ENDPOINTS="))
+        self.assertIn('"device_id": "smart-sensor-01"', endpoint_arg)
+        self.assertIn('"ip_address": "192.0.2.5"', endpoint_arg)
+        sensor = next(item for item in result["inventory"]["devices"] if item["device_id"] == "smart-sensor-01")
+        broker = next(item for item in result["inventory"]["devices"] if item["device_name"] == "MQTT Broker")
+        self.assertEqual(sensor["ip_address"], "192.0.2.5")
+        self.assertEqual(sensor["protocol"], "MQTT")
+        self.assertIsNone(sensor["port"])
+        self.assertEqual(broker["port"], 1883)
+        self.assertEqual(result["report_path"], str(report_path))
+        self.assertEqual(result["container_report_path"], "/app/reports/generated/scan.json")
+
+    def test_report_path_translation_and_bad_report_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nested = root / "generated" / "nested" / "a.json"
+            self.assertEqual(docker_launcher.resolve_host_report_path(
+                "/app/reports/generated/nested/a.json", root), nested.resolve())
+            for path in ("/tmp/a.json", "/app/reports/../secret.json", ""):
+                with self.subTest(path=path), self.assertRaises(RuntimeError):
+                    docker_launcher.resolve_host_report_path(path, root)
+            bad = root / "bad.json"
+            bad.write_text("{bad", encoding="utf-8")
+            with patch.object(docker_launcher, "REPORTS_DIR", root):
+                with self.assertRaisesRegex(RuntimeError, "missing, inaccessible, or malformed"):
+                    docker_launcher._load_host_report("/app/reports/missing.json", "scan-1")
+                with self.assertRaisesRegex(RuntimeError, "missing, inaccessible, or malformed"):
+                    docker_launcher._load_host_report("/app/reports/bad.json", "scan-1")
+                incomplete = root / "incomplete.json"
+                incomplete.write_text(json.dumps({"scan_id": "scan-1", "findings": []}), encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                    docker_launcher._load_host_report("/app/reports/incomplete.json", "scan-1")
+                valid = root / "valid.json"
+                valid.write_text(json.dumps({"scan_id": "other", "findings": [], "inventory": {}}), encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "does not match"):
+                    docker_launcher._load_host_report("/app/reports/valid.json", "scan-1")
+
+    def test_report_path_symlink_cannot_escape_host_reports_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "reports"
+            root.mkdir()
+            outside = Path(tmp) / "outside.json"
+            outside.write_text("{}", encoding="utf-8")
+            link = root / "linked.json"
+            try:
+                link.symlink_to(outside)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"Symlink creation is unavailable on this platform: {exc}")
+            with self.assertRaisesRegex(RuntimeError, "escapes"):
+                docker_launcher.resolve_host_report_path("/app/reports/linked.json", root)
+
     @patch.object(docker_launcher, "_run_compose")
     @patch.object(docker_launcher, "inspect_lab_network")
     def test_builds_runs_and_confirms_persisted_container_result(self, inspect, run_compose):

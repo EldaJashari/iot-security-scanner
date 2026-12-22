@@ -106,6 +106,23 @@ class TestDeviceFingerprinting(unittest.TestCase):
         self.assertEqual(broker["ip_address"], "127.0.0.1")
         self.assertEqual(broker["port"], 1883)
 
+    def test_dynamic_smart_sensor_mapping_is_label_and_order_independent(self):
+        endpoints = [
+            {"device_id": "mqtt-broker", "ip_address": "192.0.2.6"},
+            {"device_id": "smart-sensor-01", "ip_address": "192.0.2.5"},
+        ]
+        for ordered in (endpoints, list(reversed(endpoints))):
+            inventory = device_fingerprinting.identify_devices(
+                _network_results(), _mqtt_results(_telemetry()), device_endpoints=ordered
+            )
+            sensor = next(d for d in inventory["devices"] if d["device_id"] == "smart-sensor-01")
+            broker = next(d for d in inventory["devices"] if d["device_name"] == "MQTT Broker")
+            self.assertEqual(sensor["ip_address"], "192.0.2.5")
+            self.assertEqual(sensor["protocol"], "MQTT")
+            self.assertIsNone(sensor["port"])
+            self.assertEqual(broker["port"], 1883)
+            self.assertNotEqual(sensor["ip_address"], broker["ip_address"])
+
     def test_sensor_ip_is_null_for_mismatched_missing_or_ambiguous_labels(self):
         cases = (
             [{"device_id": "other", "ip_address": "10.30.0.7"}],

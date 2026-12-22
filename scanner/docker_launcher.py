@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import ipaddress
 import json
 from pathlib import Path
+from pathlib import PurePosixPath
 import subprocess
 import uuid
 from typing import Iterable
@@ -12,6 +13,7 @@ from typing import Iterable
 LAB_NETWORK_NAME = "iot-security-lab"
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 REPORTS_DIR = PROJECT_ROOT / "reports"
+CONTAINER_REPORTS_DIR = PurePosixPath("/app/reports")
 
 
 class DockerNetworkValidationError(RuntimeError):
@@ -157,8 +159,11 @@ def inspect_lab_network(
     metadata = _single_inspect_object(inspect_data)
     containers = metadata.get("Containers", {})
     endpoint_by_id = {
-        item.get("ContainerID"): item.get("IPv4Address", "").split("/")[0]
-        for item in containers.values() if isinstance(item, dict) and item.get("ContainerID")
+        container_id: item.get("IPv4Address", "").split("/")[0]
+        for container_id, item in containers.items()
+        if isinstance(container_id, str)
+        and isinstance(item, dict)
+        and item.get("IPv4Address")
     }
     if not endpoint_by_id:
         return network
@@ -215,6 +220,42 @@ def _run_compose(command: list[str], timeout: float) -> subprocess.CompletedProc
     return result
 
 
+def resolve_host_report_path(container_path: str, reports_dir: Path | None = None) -> Path:
+    """Translate a report path under the mounted /app/reports to its host path."""
+    try:
+        if not isinstance(container_path, str) or not container_path:
+            raise ValueError("empty report path")
+        container_report = PurePosixPath(container_path)
+        relative = container_report.relative_to(CONTAINER_REPORTS_DIR)
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError("Scanner returned a report path outside the mounted reports directory.") from exc
+    if not relative.parts or any(part in (".", "..") for part in relative.parts):
+        raise RuntimeError("Scanner returned an unsafe report path.")
+    try:
+        host_reports_dir = (Path(reports_dir) if reports_dir is not None else REPORTS_DIR).resolve()
+        candidate = host_reports_dir.joinpath(*relative.parts).resolve()
+        candidate.relative_to(host_reports_dir)
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError("Could not safely resolve the host report path.") from exc
+    except ValueError as exc:
+        raise RuntimeError("Scanner report path escapes the host reports directory.") from exc
+    return candidate
+
+
+def _load_host_report(container_path: str, scan_id: str) -> tuple[Path, dict]:
+    host_path = resolve_host_report_path(container_path)
+    try:
+        with host_path.open(encoding="utf-8") as handle:
+            saved_report = json.load(handle)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Scanner report is missing, inaccessible, or malformed on the host: {host_path}") from exc
+    if not isinstance(saved_report, dict) or saved_report.get("scan_id") != scan_id:
+        raise RuntimeError("Host report does not match the current scan ID.")
+    if not isinstance(saved_report.get("findings"), list) or not isinstance(saved_report.get("inventory"), dict):
+        raise RuntimeError("Host report is incomplete.")
+    return host_path, saved_report
+
+
 def run_container_validation(
     docker_command: str = "docker",
     timeout: float = 600.0,
@@ -263,11 +304,16 @@ def run_container_validation(
     return container_result
 
 
-def run_container_scan(docker_command: str = "docker", timeout: float = 600.0) -> dict:
+def run_container_scan(docker_command: str = "docker", timeout: float = 600.0,
+                       progress_callback=None) -> dict:
     """Run the integrated scanner with a fresh, validated Docker endpoint snapshot."""
+    if progress_callback is not None:
+        progress_callback("Inspecting and validating the IoT lab network")
     network = inspect_lab_network(docker_command=docker_command)
     common = [docker_command, "compose", "-f", str(PROJECT_ROOT / "docker-compose.yml")]
     _run_compose(common + ["build", "scanner"], timeout=timeout)
+    if progress_callback is not None:
+        progress_callback("Scanning validated IoT lab endpoints")
     command = common + [
         "run", "--rm", "--no-deps",
         "-e", f"IOT_LAB_NETWORK_NAME={network.name}",
@@ -280,11 +326,22 @@ def run_container_scan(docker_command: str = "docker", timeout: float = 600.0) -
     ]
     result = _run_compose(command, timeout=timeout)
     try:
-        return json.loads(result.stdout.strip().splitlines()[-1])
-    except (IndexError, json.JSONDecodeError):
-        # The CLI prints progress before the report; successful completion is
-        # persisted by the scanner's standard report and history writers.
-        return {"status": "complete", "output": result.stdout}
+        report = json.loads(result.stdout.strip().splitlines()[-1])
+    except (IndexError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Scanner container did not return its saved JSON report metadata.") from exc
+    if not isinstance(report, dict) or not report.get("scan_id") or not report.get("report_path"):
+        raise RuntimeError("Scanner container returned an incomplete scan report.")
+    host_path, saved_report = _load_host_report(report["report_path"], report["scan_id"])
+    report["container_report_path"] = report["report_path"]
+    report["report_path"] = str(host_path)
+    # Return the persisted artifact, keeping the exact metadata returned by the
+    # process only where it describes the path translation.
+    saved_report["report_path"] = str(host_path)
+    saved_report["container_report_path"] = report["container_report_path"]
+    report = saved_report
+    if progress_callback is not None:
+        progress_callback("Docker IoT Lab scan and report generation complete")
+    return report
 
 
 if __name__ == "__main__":

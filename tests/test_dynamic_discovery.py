@@ -77,7 +77,8 @@ class TestDynamicDiscovery(unittest.TestCase):
                 return_value=(
                     "10.20.0.0/24",
                     ("10.20.0.4", "10.20.0.5"),
-                    ({"device_id": "sensor-live-1", "ip_address": "10.20.0.5"},),
+                    ({"device_id": "unrelated", "ip_address": "10.20.0.4"},
+                     {"device_id": "smart-sensor-01", "ip_address": "10.20.0.5"}),
                 ),
             ),
             patch.object(network_scanner, "scan_network", return_value=network),
@@ -96,7 +97,7 @@ class TestDynamicDiscovery(unittest.TestCase):
         return mqtt_call, generate, result
 
     def test_dynamic_broker_endpoint_is_passed_to_mqtt_scanner_and_sensor_is_identified(self):
-        payload = '{"device_id":"sensor-live-1","temperature":22.5,"humidity":45.0,"status":"online","timestamp":"2026-12-21T12:00:00+00:00"}'
+        payload = '{"device_id":"smart-sensor-01","temperature":22.5,"humidity":45.0,"status":"online","timestamp":"2026-12-21T12:00:00+00:00"}'
         mqtt = {"host": "10.20.0.4", "port": 1883, "reachable": True,
                 "checks": {"subscribe": [{"topic": "iot/sensor/data", "allowed": True,
                                              "sample_message": {"topic": "iot/sensor/data", "payload": payload}}]},
@@ -106,12 +107,16 @@ class TestDynamicDiscovery(unittest.TestCase):
         mqtt_call, generate, _ = self._run_dynamic_workflow(ports, mqtt)
         mqtt_call.assert_called_once_with(host="10.20.0.4", port=1883, listen_seconds=6)
         inventory = generate.call_args.kwargs["inventory"]
-        broker = next(device for device in inventory["devices"] if device["port"] == 1883)
         sensor = next(device for device in inventory["devices"] if device["device_type"] == "IoT Sensor")
+        broker = next(device for device in inventory["devices"] if device["device_name"] == "MQTT Broker")
         self.assertEqual(broker["device_name"], "MQTT Broker")
-        self.assertEqual(sensor["device_id"], "sensor-live-1")
+        self.assertEqual(sensor["device_id"], "smart-sensor-01")
         self.assertEqual(sensor["status"], "Available")
         self.assertEqual(sensor["ip_address"], "10.20.0.5")
+        self.assertEqual(sensor["protocol"], "MQTT")
+        self.assertIsNone(sensor["port"])
+        self.assertEqual(broker["port"], 1883)
+        self.assertNotEqual(sensor["ip_address"], broker["ip_address"])
         self.assertEqual(sensor["associated_device"], "MQTT Broker (10.20.0.4:1883)")
 
     def test_missing_broker_evidence_never_calls_mqtt_scanner_with_none(self):

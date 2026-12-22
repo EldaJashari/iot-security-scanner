@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 
 LOCAL_TARGET = "127.0.0.1"  # Legacy fallback for direct isolated use.
 SENSOR_TOPIC = "iot/sensor/data"
+THERMOSTAT_DEVICE_ID = "smart-thermostat-01"
+THERMOSTAT_TOPIC = f"iot/thermostat/{THERMOSTAT_DEVICE_ID}/data"
 
 DEVICE_PROFILES = {
     1883: {
@@ -123,6 +125,50 @@ def _sensor_from_mqtt_results(mqtt_results: dict | None, network_results: dict |
     }
 
 
+def _thermostat_from_results(mqtt_results, device_endpoints=()):
+    sample = None
+    checks = mqtt_results.get("checks", {}) if isinstance(mqtt_results, dict) else {}
+    for subscription in checks.get("subscribe", []):
+        if subscription.get("topic") == THERMOSTAT_TOPIC and subscription.get("allowed"):
+            sample = subscription.get("sample_message")
+            break
+    telemetry = None
+    if isinstance(sample, dict) and sample.get("topic") == THERMOSTAT_TOPIC:
+        try:
+            candidate = json.loads(sample.get("payload", ""))
+        except (json.JSONDecodeError, TypeError):
+            candidate = None
+        if (isinstance(candidate, dict) and candidate.get("device_id") == THERMOSTAT_DEVICE_ID
+                and candidate.get("device_type") == "smart_thermostat"
+                and _is_finite_number(candidate.get("temperature_c"))
+                and _is_finite_number(candidate.get("humidity_percent"))
+                and isinstance(candidate.get("timestamp"), str)):
+            try:
+                datetime.fromisoformat(candidate["timestamp"].replace("Z", "+00:00"))
+                telemetry = candidate
+            except ValueError:
+                pass
+    matches = [item.get("ip_address") for item in (device_endpoints or ())
+               if isinstance(item, dict) and item.get("device_id") == THERMOSTAT_DEVICE_ID
+               and isinstance(item.get("ip_address"), str)]
+    detected = len(matches) == 1
+    return {
+        "device_name": "Smart Thermostat" if detected else "Smart Thermostat (not detected)",
+        "device_type": "smart_thermostat",
+        "device_id": THERMOSTAT_DEVICE_ID if detected else None,
+        "ip_address": matches[0] if detected else None,
+        "port": None,
+        "protocol": "MQTT",
+        "service": "MQTT client",
+        "product": None,
+        "version": None,
+        "status": "Available" if detected else "Not detected",
+        "associated_device": (f"MQTT Broker ({mqtt_results.get('host')}:{mqtt_results.get('port')})"
+                              if isinstance(mqtt_results, dict) and mqtt_results.get("host") else "MQTT Broker"),
+        "telemetry": telemetry,
+    }
+
+
 def identify_devices(
     network_results: dict,
     mqtt_results: dict | None = None,
@@ -168,6 +214,14 @@ def identify_devices(
         })
 
     inventory.append(_sensor_from_mqtt_results(mqtt_results, network_results, device_endpoints))
+    # Docker identity labels are authoritative for an MQTT-only client, which
+    # correctly has no listening TCP port. Telemetry is attached when collected.
+    known_ids = {item.get("device_id") for item in (device_endpoints or ()) if isinstance(item, dict)}
+    if THERMOSTAT_DEVICE_ID in known_ids or (isinstance(mqtt_results, dict) and any(
+        item.get("topic") == THERMOSTAT_TOPIC
+        for item in mqtt_results.get("checks", {}).get("subscribe", [])
+    )):
+        inventory.append(_thermostat_from_results(mqtt_results, device_endpoints))
     detected_devices = sum(device["status"] != "Not detected" for device in inventory)
     return {
         "scanned_at": datetime.now(timezone.utc).isoformat(),

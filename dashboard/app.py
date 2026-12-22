@@ -12,6 +12,7 @@ if str(ROOT) not in sys.path:
 
 from dashboard.theme import apply_theme, metric_card
 from scanner import time_utils
+from scanner import docker_launcher
 from main import ScanAlreadyRunningError, run_scan
 
 REPORTS_DIR = ROOT / "reports"
@@ -141,18 +142,34 @@ def _severity_rows(report: dict) -> list[dict]:
     return [{"Severity": level, "Findings": int(summary.get(level, 0) or 0)} for level in SEVERITIES]
 
 
-def _run_scan(status, session_state=None, scan_callable=None) -> None:
+def _run_scan(status, session_state=None, scan_callable=None, scan_mode="Ordinary network") -> None:
     state = st.session_state if session_state is None else session_state
-    scanner = run_scan if scan_callable is None else scan_callable
+    if scan_callable is not None:
+        scanner = scan_callable
+    elif scan_mode == "IoT Lab (Docker)":
+        scanner = docker_launcher.run_container_scan
+    else:
+        scanner = run_scan
     if state.get("scan_in_progress"):
         return
     state["scan_in_progress"] = True
+    # A failed run must never leave a previous success looking current.
+    state.pop("scan_run_result", None)
     try:
         report = scanner(progress_callback=lambda message: status.update(label=message, state="running"))
         if not isinstance(report, dict) or not report.get("scan_id") or not report.get("report_path"):
             raise RuntimeError("The scanner did not return a completed, saved report.")
+        report_path = Path(report["report_path"])
+        try:
+            with report_path.open(encoding="utf-8") as handle:
+                saved_report = json.load(handle)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"The current scan report cannot be loaded from the host: {report_path}") from exc
+        if not isinstance(saved_report, dict) or saved_report.get("scan_id") != report["scan_id"]:
+            raise RuntimeError("The saved report does not match the current scan ID.")
         state["scan_run_result"] = {
             "ok": True,
+            "scan_id": report["scan_id"],
             "report_path": report.get("report_path"),
         }
         status.update(label="Scan completed; reports refreshed.", state="complete")
@@ -421,9 +438,10 @@ def main() -> None:
         st.title("IoT Security Scanner")
         st.caption("LOCAL LAB | SECURITY MONITORING")
         page = st.radio("Navigation", PAGES, label_visibility="collapsed")
+        scan_mode = st.selectbox("Scan mode", ("Ordinary network", "IoT Lab (Docker)"))
         if st.button("Run new scan", type="primary", use_container_width=True, disabled=st.session_state.get("scan_in_progress", False)):
-            with st.status("Starting local scan...", expanded=True) as status:
-                _run_scan(status)
+            with st.status("Starting scan...", expanded=True) as status:
+                _run_scan(status, scan_mode=scan_mode)
             st.rerun()
         _render_run_status()
 
