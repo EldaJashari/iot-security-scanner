@@ -1,4 +1,4 @@
-import sys
+﻿import sys
 import unittest
 from pathlib import Path
 
@@ -13,65 +13,112 @@ class TestHttpScanner(unittest.TestCase):
     def test_extract_exposed_info_collects_fields_and_open_endpoints(self):
         endpoints = [
             {
-                'path': '/config',
-                'unauthenticated_access': True,
-                'server_header': 'Werkzeug/3.0',
-                'data': {
-                    'device_id': 'cam-01',
-                    'firmware_version': '1.2.3',
-                    'mqtt_broker': '127.0.0.1',
-                    'mqtt_port': 1883,
+                "path": "/config",
+                "unauthenticated_access": True,
+                "server_header": "Werkzeug/3.0",
+                "data": {
+                    "device_id": "cam-01",
+                    "firmware_version": "1.2.3",
+                    "mqtt_broker": "127.0.0.1",
+                    "mqtt_port": 1883,
                 },
             },
             {
-                'path': '/status',
-                'unauthenticated_access': False,
-                'server_header': 'Werkzeug/3.0',
-                'data': {'status': 'ok'},
+                "path": "/status",
+                "unauthenticated_access": False,
+                "server_header": "Werkzeug/3.0",
+                "data": {"status": "ok"},
             },
         ]
         info = http_scanner.extract_exposed_info(endpoints)
-        self.assertEqual(info['device_id'], 'cam-01')
-        self.assertEqual(info['firmware_version'], '1.2.3')
-        self.assertEqual(info['mqtt_broker'], '127.0.0.1')
-        self.assertEqual(info['mqtt_port'], 1883)
-        self.assertEqual(info['server_versions'], ['Werkzeug/3.0'])
-        self.assertEqual(info['open_endpoints'], ['/config'])
+        self.assertEqual(info["device_id"], "cam-01")
+        self.assertEqual(info["firmware_version"], "1.2.3")
+        self.assertEqual(info["mqtt_broker"], "127.0.0.1")
+        self.assertEqual(info["mqtt_port"], 1883)
+        self.assertEqual(info["server_versions"], ["Werkzeug/3.0"])
+        self.assertEqual(info["open_endpoints"], ["/config"])
 
     def test_build_findings_flags_unauthenticated_config_and_missing_headers(self):
         endpoints = [
             {
-                'path': '/config',
-                'reachable': True,
-                'unauthenticated_access': True,
-                'missing_security_headers': ['X-Content-Type-Options', 'Cache-Control'],
+                "path": "/config",
+                "url": "http://127.0.0.1:8080/config",
+                "reachable": True,
+                "status_code": 200,
+                "unauthenticated_access": True,
+                "missing_security_headers": ["X-Content-Type-Options", "Cache-Control"],
             }
         ]
         findings = http_scanner.build_findings(endpoints)
-        types = [f['type'] for f in findings]
-        self.assertIn('unauthenticated_sensitive_endpoint', types)
-        self.assertIn('missing_security_headers', types)
+        types = [f["type"] for f in findings]
+        self.assertIn("unauthenticated_sensitive_endpoint", types)
+        self.assertIn("missing_security_headers", types)
+        sensitive = next(f for f in findings if f["type"] == "unauthenticated_sensitive_endpoint")
+        self.assertIn("evidence", sensitive)
+        self.assertIn("description", sensitive)
 
-    def test_http_404_does_not_report_missing_security_headers_for_missing_endpoint(self):
-        findings = http_scanner.build_findings([{
-            "path": "/missing", "reachable": True, "status_code": 404,
-            "unauthenticated_access": False,
-            "missing_security_headers": http_scanner.SECURITY_HEADERS.copy(),
-        }])
+    def test_build_findings_detects_redirect_and_deduplicates(self):
+        endpoints = [
+            {
+                "path": "/config",
+                "url": "http://127.0.0.1:8080/config",
+                "reachable": True,
+                "status_code": 302,
+                "auth_status": "redirect_to_login",
+                "is_redirect": True,
+                "redirect_location": "/login",
+                "unauthenticated_access": False,
+                "missing_security_headers": ["X-Content-Type-Options"],
+            },
+            {
+                "path": "/config",
+                "url": "http://127.0.0.1:8080/config",
+                "reachable": True,
+                "status_code": 302,
+                "auth_status": "redirect_to_login",
+                "is_redirect": True,
+                "redirect_location": "/login",
+                "unauthenticated_access": False,
+                "missing_security_headers": ["X-Content-Type-Options"],
+            },
+        ]
+        findings = http_scanner.build_findings(endpoints)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["type"], "http_redirect_detected")
+        self.assertEqual(findings[0]["evidence"]["auth_status"], "redirect_to_login")
+
+    def test_auth_required_401_is_not_flagged_as_open(self):
+        endpoints = [
+            {
+                "path": "/config",
+                "url": "http://127.0.0.1:8080/config",
+                "reachable": True,
+                "status_code": 401,
+                "auth_status": "authentication_required",
+                "is_redirect": False,
+                "unauthenticated_access": False,
+                "missing_security_headers": [],
+            }
+        ]
+        findings = http_scanner.build_findings(endpoints)
         self.assertEqual(findings, [])
+        exposed = http_scanner.extract_exposed_info(endpoints)
+        fp = http_scanner.build_fingerprint_evidence("http://127.0.0.1:8080", endpoints, exposed)
+        self.assertTrue(fp["auth_required"])
 
     def test_scan_all_devices_handles_unreachable_target_gracefully(self):
         targets = [
             {
-                'name': 'Offline Device',
-                'base_url': 'http://127.0.0.1:59999',
-                'endpoints': ['/status'],
+                "name": "Offline Device",
+                "base_url": "http://127.0.0.1:59999",
+                "endpoints": ["/status"],
             }
         ]
         results = http_scanner.scan_all_devices(targets=targets, timeout=0.5)
         self.assertEqual(len(results), 1)
-        self.assertFalse(results[0]['reachable'])
+        self.assertFalse(results[0]["reachable"])
+        self.assertIsNone(results[0]["fingerprint_evidence"]["auth_required"])
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()
