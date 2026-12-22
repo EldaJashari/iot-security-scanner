@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from scanner import device_availability
+from scanner import network_topology
 from scanner.time_utils import timestamp_sort_key
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -323,14 +324,16 @@ def record_scan(report: dict, history_dir: Path | str | None = None) -> dict:
     existing = _load_history(path)
     if existing is not None:
         report["change_detection"] = existing.get("change_detection", compare_reports(existing))
-        if "availability" in existing:
-            report["availability"] = existing["availability"]
+        for section in ("availability", "topology"):
+            if section in existing:
+                report[section] = existing[section]
         return report
 
     # Lab scans are compared with lab scans, ordinary scans with ordinary scans.
     previous = _previous_report(directory, report["scan_id"], device_availability.scan_scope(report))
     report["change_detection"] = compare_reports(report, previous)
     device_availability.attach_availability(report, _earlier_reports(directory, report["scan_id"]))
+    report["topology"] = network_topology.build_topology(report)
     with path.open("w", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2, ensure_ascii=False)
     return report

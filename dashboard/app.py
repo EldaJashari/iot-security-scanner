@@ -4,14 +4,16 @@ import json
 import sys
 from pathlib import Path
 
+import altair as alt
 import streamlit as st
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from dashboard.theme import apply_theme, metric_card
+from dashboard.theme import COLORS, apply_theme, metric_card
 from scanner import device_availability
+from scanner import network_topology
 from scanner import time_utils
 from scanner import docker_launcher
 from main import ScanAlreadyRunningError, run_scan
@@ -21,6 +23,7 @@ PAGES = (
     "Dashboard",
     "Device Inventory",
     "Device Availability",
+    "Network Topology",
     "Security Findings",
     "Scan History",
     "Security Baseline",
@@ -248,12 +251,16 @@ def _render_dashboard(reports: list[dict]) -> None:
     left, right = st.columns([1, 1])
     with left:
         st.subheader("Finding severity")
-        st.bar_chart(
-            _severity_rows(latest),
-            x="Severity",
-            y="Findings",
-            color="Severity",
-            height=230,
+        # Fixed order and colours, so the chart matches the severity cards above.
+        colors = [COLORS["critical"], COLORS["medium"], COLORS["low"]]
+        st.altair_chart(
+            alt.Chart(alt.Data(values=_severity_rows(latest))).mark_bar().encode(
+                x=alt.X("Severity:N", sort=list(SEVERITIES), title=None, axis=alt.Axis(labelAngle=0)),
+                y=alt.Y("Findings:Q", axis=alt.Axis(tickMinStep=1)),
+                color=alt.Color("Severity:N", legend=None, scale=alt.Scale(domain=list(SEVERITIES), range=colors)),
+                tooltip=["Severity:N", "Findings:Q"],
+            ).properties(height=230),
+            use_container_width=True,
         )
     with right:
         st.subheader("Recent scans")
@@ -374,6 +381,59 @@ def _render_availability(reports: list[dict]) -> None:
                        if item.get("previous_ip_address") else item.get("ip_address")),
         "Scan": str(item.get("scan_id", "Unknown"))[:8],
     } for item in events if item["event"] in selected], empty_message="No device changes recorded yet.")
+
+
+def _render_topology(reports: list[dict]) -> None:
+    st.title("Network Topology")
+    st.caption("How the devices communicate, based only on evidence from the scan")
+    if not reports:
+        st.info("No reports are available.")
+        return
+    index = st.selectbox("Report", range(len(reports)), format_func=lambda value: _report_label(reports[value]),
+                         key=f"topology_report_{reports[0].get('scan_id', 'none')}")
+    report = reports[index]
+    # Older reports hold the evidence but no topology section, so build it here.
+    topology = report.get("topology")
+    if not isinstance(topology, dict):
+        topology = network_topology.build_topology(report)
+    if not topology.get("nodes"):
+        st.info("This report contains no devices to draw.")
+        return
+    summary = topology["summary"]
+    columns = st.columns(4)
+    kpis = (
+        ("Devices", summary["devices"], "neutral"),
+        ("Confirmed links", summary["confirmed_links"], "pass"),
+        ("Inferred links", summary["inferred_links"], "medium"),
+        ("Devices without links", summary["devices_without_links"], "neutral"),
+    )
+    for column, (label, value, tone) in zip(columns, kpis):
+        column.markdown(metric_card(label, value, tone), unsafe_allow_html=True)
+
+    show = st.radio("Show links", ("All", "Confirmed only", "Inferred only"), horizontal=True)
+    wanted = {"Confirmed only": network_topology.CONFIRMED, "Inferred only": network_topology.INFERRED}.get(show)
+    links = [link for link in topology["links"] if wanted is None or link["status"] == wanted]
+    st.image(network_topology.render_svg(topology, links), width=1120)
+    st.caption("Solid line: the scan captured a message from the device through the broker. "
+               "Dashed line: a device claims the connection or is a known client, but no traffic was captured.")
+
+    st.subheader("Links and evidence")
+    _show_table([{
+        "From": link["source_name"],
+        "To": link["target_name"],
+        "Protocol": link["protocol"],
+        "Status": link["status"].capitalize(),
+        "Reason": " ".join(link["reasons"]),
+    } for link in links], empty_message="No links match this selection.")
+    if links:
+        selected = st.selectbox("Inspect link evidence", range(len(links)), format_func=lambda value: (
+            f"{links[value]['source_name']} -> {links[value]['target_name']} "
+            f"({links[value]['protocol']}, {links[value]['status']})"))
+        st.json(links[selected]["evidence"])
+    if topology.get("unresolved_claims"):
+        st.subheader("Claims that could not be matched")
+        st.caption("A device mentioned these connections, but they are not drawn.")
+        _show_table(topology["unresolved_claims"])
 
 
 def _render_findings(reports: list[dict]) -> None:
@@ -644,6 +704,7 @@ def main() -> None:
         "Dashboard": _render_dashboard,
         "Device Inventory": _render_inventory,
         "Device Availability": _render_availability,
+        "Network Topology": _render_topology,
         "Security Findings": _render_findings,
         "Scan History": _render_history,
         "Security Baseline": _render_baseline,
