@@ -4,6 +4,7 @@ import json
 import re
 from pathlib import Path
 
+from scanner import device_availability
 from scanner.time_utils import timestamp_sort_key
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -123,6 +124,50 @@ def _device_check_complete(device: dict, evidence: dict) -> bool:
     return False
 
 
+def _missing_check_complete(device: dict, old_device: dict, evidence: dict) -> bool:
+    """Decide whether a missing device is really gone.
+
+    In the lab, Docker's list of connected devices settles it: a device that is
+    still connected is not gone, and one that is absent from the list is.
+    """
+    endpoints = device_availability.lab_endpoints(evidence)
+    device_id = old_device.get("device_id")
+    if endpoints is not None and device_id:
+        return device_id not in endpoints and _network_complete(evidence)
+    return _device_check_complete(device, evidence)
+
+
+def _align_moved_devices(current: dict, previous: dict) -> dict:
+    """Reuse the previous key of a device whose IP address changed.
+
+    Docker can assign a new address after a restart. A device is only matched
+    when its ID, or its name and type, is unique among the unmatched devices.
+    """
+    def identities(device):
+        name = str(device.get("device_name") or "").removesuffix(" (not detected)")
+        found = []
+        if device.get("device_id"):
+            found.append(("id", device["device_id"]))
+        if name and device.get("device_type") not in (None, "Unknown"):
+            found.append(("name", device["device_type"], name))
+        return found
+
+    unmatched = {key: item for key, item in previous.items() if key not in current}
+    aligned = {}
+    for key, device in current.items():
+        new_key = key
+        if key not in previous:
+            for identity in identities(device):
+                old = [k for k, item in unmatched.items() if identity in identities(item)]
+                same = [k for k, item in current.items() if k not in previous and identity in identities(item)]
+                if len(old) == 1 and len(same) == 1:
+                    new_key = old[0]
+                    unmatched.pop(new_key)
+                    break
+        aligned[new_key] = device
+    return aligned
+
+
 def compare_reports(current: dict, previous: dict | None = None) -> dict:
     """Compare reports without interpreting unavailable scanner data as a fix."""
     changes = {
@@ -175,6 +220,7 @@ def compare_reports(current: dict, previous: dict | None = None) -> dict:
         if isinstance(item, dict)
     }
     current_evidence = _dict(current.get("evidence"))
+    current_devices = _align_moved_devices(current_devices, previous_devices)
 
     for key, device in current_devices.items():
         old_device = previous_devices.get(key)
@@ -186,7 +232,7 @@ def compare_reports(current: dict, previous: dict | None = None) -> dict:
         is_detected = _device_detected(device)
         complete = _device_check_complete(device, current_evidence)
         if was_detected and not is_detected:
-            if complete:
+            if _missing_check_complete(device, old_device, current_evidence):
                 changes["inventory"]["no_longer_detected"].append({
                     "device": device,
                     "previous_status": old_device.get("status"),
@@ -206,8 +252,9 @@ def compare_reports(current: dict, previous: dict | None = None) -> dict:
                 continue
             differences = {
                 field: {"previous": old_device.get(field), "current": device.get(field)}
-                for field in ("status", "port", "service")
+                for field in ("status", "ip_address", "port", "service")
                 if old_device.get(field) != device.get(field)
+                and not (field == "ip_address" and None in (old_device.get(field), device.get(field)))
             }
             if differences:
                 changes["inventory"]["changed"].append({"device": device, "changes": differences})
@@ -215,7 +262,7 @@ def compare_reports(current: dict, previous: dict | None = None) -> dict:
     for key, old_device in previous_devices.items():
         if key in current_devices or not _device_detected(old_device):
             continue
-        if _device_check_complete(old_device, current_evidence):
+        if _missing_check_complete(old_device, old_device, current_evidence):
             changes["inventory"]["no_longer_detected"].append({
                 "device": old_device,
                 "previous_status": old_device.get("status"),
@@ -243,13 +290,21 @@ def _load_history(path: Path) -> dict | None:
         return None
 
 
-def _previous_report(history_dir: Path, current_scan_id: str) -> dict | None:
+def _earlier_reports(history_dir: Path, current_scan_id: str) -> list[dict]:
+    """Return all other valid history reports, oldest first."""
     reports = []
     for path in history_dir.glob("*.json"):
         report = _load_history(path)
         if report and report.get("scan_id") != current_scan_id:
             reports.append(report)
     reports.sort(key=lambda item: timestamp_sort_key(item.get("report_generated_at")))
+    return reports
+
+
+def _previous_report(history_dir: Path, current_scan_id: str, scope: str | None = None) -> dict | None:
+    """Return the latest earlier report, optionally from the same scan scope."""
+    reports = [item for item in _earlier_reports(history_dir, current_scan_id)
+               if scope is None or device_availability.scan_scope(item) == scope]
     return reports[-1] if reports else None
 
 
@@ -268,10 +323,14 @@ def record_scan(report: dict, history_dir: Path | str | None = None) -> dict:
     existing = _load_history(path)
     if existing is not None:
         report["change_detection"] = existing.get("change_detection", compare_reports(existing))
+        if "availability" in existing:
+            report["availability"] = existing["availability"]
         return report
 
-    previous = _previous_report(directory, report["scan_id"])
+    # Lab scans are compared with lab scans, ordinary scans with ordinary scans.
+    previous = _previous_report(directory, report["scan_id"], device_availability.scan_scope(report))
     report["change_detection"] = compare_reports(report, previous)
+    device_availability.attach_availability(report, _earlier_reports(directory, report["scan_id"]))
     with path.open("w", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2, ensure_ascii=False)
     return report

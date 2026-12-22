@@ -13,6 +13,7 @@ from scanner import report_generator
 from scanner import scan_history
 from scanner import container_probe
 from scanner import cve_mapper
+from scanner import device_availability
 
 
 def _service_targets(network_results):
@@ -154,6 +155,8 @@ def _run_scan_workflow(progress_callback=None):
             "network": network_results or {},
             "http": http_results or [],
             "mqtt": mqtt_results or {},
+            # Docker's own list of connected lab devices (IoT Lab mode only).
+            **({"lab_endpoints": [dict(item) for item in device_endpoints]} if dynamic_lab else {}),
         },
         baseline=baseline,
     )
@@ -168,6 +171,8 @@ def _run_scan_workflow(progress_callback=None):
         report["cve_mapping"] = {"source": cve_mapper.SOURCE_NAME, "status": "error",
                                  "error": str(exc), "software": [], "summary": {}}
     report = scan_history.record_scan(report)
+    if report.get("availability"):
+        device_availability.print_summary(report["availability"])
 
     report_path = report_generator.save_report(report)
     report["report_path"] = str(report_path)
