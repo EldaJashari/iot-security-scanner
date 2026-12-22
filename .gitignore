@@ -14,3 +14,4 @@ reports/generated/
 reports/history/
 .DS_Store
 Thumbs.db
+.cve_cache/
