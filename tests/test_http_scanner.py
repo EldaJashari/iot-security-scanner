@@ -140,5 +140,34 @@ class TestHttpScanner(unittest.TestCase):
         self.assertEqual(fp["match_confidence"], "none")
 
 
+    def test_dynamic_targets_preserve_expected_schema(self):
+        dynamic_targets = [
+            {
+                "name": "Smart Plug Lab",
+                "base_url": "http://127.0.0.1:59998",
+                "endpoints": ["/status", "/config"],
+            },
+            {
+                "name": "Door Lock Lab",
+                "base_url": "http://127.0.0.1:59997",
+                "endpoints": ["/status"],
+            },
+        ]
+        results = http_scanner.scan_all_devices(targets=dynamic_targets, timeout=0.3)
+        self.assertEqual(len(results), 2)
+        expected_keys = {
+            "target_name",
+            "base_url",
+            "scanned_at",
+            "reachable",
+            "exposed_info",
+            "fingerprint_evidence",
+            "findings",
+            "endpoints",
+        }
+        for item in results:
+            self.assertTrue(expected_keys.issubset(item.keys()))
+
+
 if __name__ == "__main__":
     unittest.main()
