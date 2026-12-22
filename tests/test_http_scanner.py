@@ -120,5 +120,25 @@ class TestHttpScanner(unittest.TestCase):
         self.assertIsNone(results[0]["fingerprint_evidence"]["auth_required"])
 
 
+    def test_unknown_device_classification_when_server_header_missing(self):
+        endpoints = [
+            {
+                "path": "/status",
+                "url": "http://127.0.0.1:8085/status",
+                "reachable": True,
+                "status_code": 200,
+                "auth_status": "unauthenticated_open",
+                "is_redirect": False,
+                "unauthenticated_access": True,
+                "server_header": None,
+                "missing_security_headers": [],
+            }
+        ]
+        exposed = http_scanner.extract_exposed_info(endpoints)
+        fp = http_scanner.build_fingerprint_evidence("http://127.0.0.1:8085", endpoints, exposed)
+        self.assertEqual(fp["classification"], "unknown")
+        self.assertEqual(fp["match_confidence"], "none")
+
+
 if __name__ == "__main__":
     unittest.main()

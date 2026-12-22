@@ -176,11 +176,23 @@ def build_fingerprint_evidence(base_url: str, endpoint_results: list[dict], expo
         auth_required = False
     else:
         auth_required = "partial"
+    if not primary_server:
+        classification = "unknown"
+        confidence = "none"
+    elif product and version:
+        classification = "identified"
+        confidence = "medium"
+    else:
+        classification = "partial"
+        confidence = "low"
+
     return {
         "host": parsed_host,
         "server_header": primary_server,
         "product": product,
         "version": version,
+        "classification": classification,
+        "match_confidence": confidence,
         "auth_required": auth_required,
         "open_endpoints": exposed_info.get("open_endpoints", []),
     }
