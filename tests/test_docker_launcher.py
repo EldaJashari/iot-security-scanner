@@ -10,6 +10,7 @@ if str(ROOT) not in sys.path:
 
 from scanner import docker_launcher
 from scanner import container_probe
+from scanner import device_fingerprinting
 
 
 def _network(**overrides):
@@ -75,13 +76,15 @@ class TestDockerInspection(unittest.TestCase):
     def test_inspects_exact_named_network_and_parses_metadata(self, run):
         run.side_effect = [
             Mock(returncode=0, stdout=json.dumps([_network()]), stderr=""),
-            Mock(returncode=0, stdout=json.dumps([
-                {"Id": "id-a", "Config": {"Labels": {"iot.device_id": "smart-sensor-01"}}},
-                {"Id": "id-b", "Config": {"Labels": {}}},
-            ]), stderr=""),
+            Mock(returncode=0, stdout=json.dumps([{
+                "Id": "id-b", "Config": {"Labels": {}},
+            }]), stderr=""),
+            Mock(returncode=0, stdout=json.dumps([{
+                "Id": "id-a", "Config": {"Labels": {"iot.device_id": "smart-sensor-01"}},
+            }]), stderr=""),
         ]
         result = docker_launcher.inspect_lab_network()
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, 3)
         self.assertEqual(run.call_args_list[0].args[0], ["docker", "network", "inspect", "iot-security-lab"])
         self.assertEqual(result.subnet, "192.0.2.0/28")
         self.assertEqual(result.device_endpoints, ({"device_id": "smart-sensor-01", "ip_address": "192.0.2.2"},))
@@ -91,12 +94,54 @@ class TestDockerInspection(unittest.TestCase):
         run.side_effect = [
             Mock(returncode=0, stdout=json.dumps([_network()]), stderr=""),
             Mock(returncode=0, stdout=json.dumps([
-                {"Id": "id-a", "Config": {"Labels": {}}},
                 {"Id": "id-b", "Config": {"Labels": {"iot.device_id": "other-device"}}},
+            ]), stderr=""),
+            Mock(returncode=0, stdout=json.dumps([
+                {"Id": "id-a", "Config": {"Labels": {}}},
             ]), stderr=""),
         ]
         result = docker_launcher.inspect_lab_network()
         self.assertEqual(result.device_endpoints, ({"device_id": "other-device", "ip_address": "192.0.2.3"},))
+
+    @patch.object(docker_launcher.subprocess, "run")
+    def test_stale_endpoint_inspect_does_not_discard_sensor_label_mapping(self, run):
+        # A removed container can remain visible briefly in network inspection.
+        # Batch `docker inspect` then fails as a whole; each endpoint must be
+        # isolated so the live sensor still contributes its exact label/IP pair.
+        run.side_effect = [
+            Mock(returncode=0, stdout=json.dumps([_network()]), stderr=""),
+            Mock(returncode=1, stdout="", stderr="No such object: id-b"),
+            Mock(returncode=0, stdout=json.dumps([{
+                "Id": "id-a", "Config": {"Labels": {"iot.device_id": "smart-sensor-01"}},
+            }]), stderr=""),
+        ]
+        result = docker_launcher.inspect_lab_network()
+        self.assertEqual(result.device_endpoints, (
+            {"device_id": "smart-sensor-01", "ip_address": "192.0.2.2"},
+        ))
+        self.assertEqual(run.call_args_list[1].args[0], ["docker", "inspect", "id-b"])
+        self.assertEqual(run.call_args_list[2].args[0], ["docker", "inspect", "id-a"])
+
+        telemetry = json.dumps({
+            "device_id": "smart-sensor-01", "temperature": 22.5, "humidity": 45,
+            "status": "online", "timestamp": "2026-12-22T00:00:00+00:00",
+        })
+        inventory = device_fingerprinting.identify_devices(
+            {"target": "192.0.2.0/28", "open_ports": [{
+                "target": "192.0.2.3", "port": 1883, "protocol": "tcp",
+                "service": {"name": "mqtt", "product": "Mosquitto", "version": "2"},
+            }]},
+            {"host": "192.0.2.3", "port": 1883, "checks": {"subscribe": [{
+                "topic": "iot/sensor/data", "allowed": True,
+                "sample_message": {"topic": "iot/sensor/data", "payload": telemetry},
+            }]}},
+            device_endpoints=result.device_endpoints,
+        )
+        sensor = next(item for item in inventory["devices"] if item["device_type"] == "IoT Sensor")
+        self.assertEqual(sensor["device_id"], "smart-sensor-01")
+        self.assertEqual(sensor["ip_address"], "192.0.2.2")
+        self.assertIsNone(sensor["port"])
+        self.assertEqual(sensor["associated_device"], "MQTT Broker (192.0.2.3:1883)")
 
     @patch.object(docker_launcher.subprocess, "run")
     def test_reports_docker_inspection_failure(self, run):

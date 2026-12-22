@@ -162,33 +162,34 @@ def inspect_lab_network(
     }
     if not endpoint_by_id:
         return network
-    try:
-        result = subprocess.run(
-            [docker_command, "inspect", *endpoint_by_id], capture_output=True,
-            text=True, timeout=timeout, check=False,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return network
-    if result.returncode != 0:
-        return network
-    try:
-        inspected = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return network
-    if not isinstance(inspected, list):
-        return network
     device_endpoints = []
-    for container in inspected:
+    for endpoint_id, address in endpoint_by_id.items():
+        try:
+            result = subprocess.run(
+                [docker_command, "inspect", endpoint_id], capture_output=True,
+                text=True, timeout=timeout, check=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode != 0:
+            # A container can disappear between network inspection and label
+            # inspection. Keep processing other endpoints independently.
+            continue
+        try:
+            inspected = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(inspected, list) or len(inspected) != 1:
+            continue
+        container = inspected[0]
         if not isinstance(container, dict):
             continue
         device_id = (container.get("Config", {}).get("Labels") or {}).get("iot.device_id")
         container_id = container.get("Id")
-        endpoint_matches = [address for endpoint_id, address in endpoint_by_id.items()
-                            if isinstance(container_id, str)
-                            and (endpoint_id == container_id or endpoint_id.startswith(container_id)
-                                 or container_id.startswith(endpoint_id))]
-        address = endpoint_matches[0] if len(endpoint_matches) == 1 else None
-        if isinstance(device_id, str) and device_id.strip() and address:
+        if (isinstance(container_id, str)
+                and (endpoint_id == container_id or endpoint_id.startswith(container_id)
+                     or container_id.startswith(endpoint_id))
+                and isinstance(device_id, str) and device_id.strip() and address):
             device_endpoints.append({"device_id": device_id, "ip_address": address})
     return LabNetwork(network.name, network.network_id, network.subnet, network.addresses,
                       tuple(device_endpoints))
