@@ -27,10 +27,13 @@ class TestScanWorkflow(unittest.TestCase):
         status = FakeStatus()
         session = {}
         with tempfile.TemporaryDirectory() as tmp:
-            report_path = Path(tmp) / "scan.json"
+            reports_root = Path(tmp) / "reports"
+            reports_root.mkdir()
+            report_path = reports_root / "scan.json"
             report_path.write_text(json.dumps({"scan_id": "scan-1", "findings": [], "inventory": {}}), encoding="utf-8")
             scan = Mock(return_value={"scan_id": "scan-1", "report_path": str(report_path)})
-            dashboard_app._run_scan(status, session_state=session, scan_callable=scan)
+            with patch.object(dashboard_app, "REPORTS_DIR", reports_root):
+                dashboard_app._run_scan(status, session_state=session, scan_callable=scan)
 
         scan.assert_called_once()
         self.assertEqual(session["scan_run_result"]["ok"], True)
@@ -53,10 +56,13 @@ class TestScanWorkflow(unittest.TestCase):
         status = FakeStatus()
         session = {}
         with tempfile.TemporaryDirectory() as tmp:
-            report_path = Path(tmp) / "lab.json"
+            reports_root = Path(tmp) / "reports"
+            reports_root.mkdir()
+            report_path = reports_root / "lab.json"
             report_path.write_text(json.dumps({"scan_id": "lab-1", "findings": [], "inventory": {"devices": []}}), encoding="utf-8")
             launcher.return_value = {"scan_id": "lab-1", "report_path": str(report_path), "container_report_path": "/app/reports/lab.json"}
-            dashboard_app._run_scan(status, session, scan_callable=None, scan_mode="IoT Lab (Docker)")
+            with patch.object(dashboard_app, "REPORTS_DIR", reports_root):
+                dashboard_app._run_scan(status, session, scan_callable=None, scan_mode="IoT Lab (Docker)")
         launcher.assert_called_once()
         ordinary.assert_not_called()
         self.assertTrue(session["scan_run_result"]["ok"])
@@ -69,10 +75,13 @@ class TestScanWorkflow(unittest.TestCase):
         status = FakeStatus()
         session = {}
         with tempfile.TemporaryDirectory() as tmp:
-            report_path = Path(tmp) / "local.json"
+            reports_root = Path(tmp) / "reports"
+            reports_root.mkdir()
+            report_path = reports_root / "local.json"
             report_path.write_text(json.dumps({"scan_id": "local-1", "findings": [], "inventory": {}}), encoding="utf-8")
             ordinary.return_value = {"scan_id": "local-1", "report_path": str(report_path)}
-            dashboard_app._run_scan(status, session, scan_mode="Ordinary network")
+            with patch.object(dashboard_app, "REPORTS_DIR", reports_root):
+                dashboard_app._run_scan(status, session, scan_mode="Ordinary network")
         ordinary.assert_called_once()
         launcher.assert_not_called()
         self.assertTrue(session["scan_run_result"]["ok"])
@@ -86,6 +95,19 @@ class TestScanWorkflow(unittest.TestCase):
         self.assertNotIn("scan_id", session["scan_run_result"])
         self.assertFalse(session["scan_in_progress"])
         self.assertEqual(status.updates[-1]["state"], "error")
+
+    def test_dashboard_rejects_report_path_outside_reports_directory(self):
+        status = FakeStatus()
+        session = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "outside.json"
+            outside.write_text(json.dumps({"scan_id": "escape", "findings": [], "inventory": {}}), encoding="utf-8")
+            scan = Mock(return_value={"scan_id": "escape", "report_path": str(outside)})
+            with patch.object(dashboard_app, "REPORTS_DIR", Path(tmp) / "reports"):
+                dashboard_app._run_scan(status, session, scan_callable=scan)
+        self.assertFalse(session["scan_run_result"]["ok"])
+        self.assertIn("outside the reports directory", session["scan_run_result"]["stderr"])
+        self.assertFalse(session["scan_in_progress"])
 
     def test_dashboard_shows_clear_missing_nmap_failure(self):
         status = FakeStatus()

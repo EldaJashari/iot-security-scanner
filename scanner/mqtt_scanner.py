@@ -31,6 +31,9 @@ DEFAULT_TLS_PORT = 8883
 LAB_TOPICS = [
     "iot/sensor/data",
     "iot/thermostat/smart-thermostat-01/data",
+    "iot/door-lock/smart-door-lock-01/data",
+    "iot/motion-detector/motion-detector-01/data",
+    "iot/smart-plug/smart-plug-01/data",
     "iot/security-test",
 ]
 

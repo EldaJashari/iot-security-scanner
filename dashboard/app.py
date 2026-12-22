@@ -159,7 +159,12 @@ def _run_scan(status, session_state=None, scan_callable=None, scan_mode="Ordinar
         report = scanner(progress_callback=lambda message: status.update(label=message, state="running"))
         if not isinstance(report, dict) or not report.get("scan_id") or not report.get("report_path"):
             raise RuntimeError("The scanner did not return a completed, saved report.")
-        report_path = Path(report["report_path"])
+        try:
+            reports_root = REPORTS_DIR.resolve()
+            report_path = Path(report["report_path"]).resolve()
+            report_path.relative_to(reports_root)
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise RuntimeError("The scanner returned a report path outside the reports directory.") from exc
         try:
             with report_path.open(encoding="utf-8") as handle:
                 saved_report = json.load(handle)

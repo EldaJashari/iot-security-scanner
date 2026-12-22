@@ -9,6 +9,29 @@ LOCAL_TARGET = "127.0.0.1"  # Legacy fallback for direct isolated use.
 SENSOR_TOPIC = "iot/sensor/data"
 THERMOSTAT_DEVICE_ID = "smart-thermostat-01"
 THERMOSTAT_TOPIC = f"iot/thermostat/{THERMOSTAT_DEVICE_ID}/data"
+NEW_DEVICES = {
+    "smart-door-lock-01": ("Smart Door Lock", "smart_door_lock", "iot/door-lock/smart-door-lock-01/data"),
+    "motion-detector-01": ("Motion Detector", "motion_detector", "iot/motion-detector/motion-detector-01/data"),
+    "smart-plug-01": ("Smart Plug", "smart_plug", "iot/smart-plug/smart-plug-01/data"),
+}
+
+def _device_telemetry(device_id, sample):
+    if not isinstance(sample, dict) or sample.get("topic") != NEW_DEVICES[device_id][2]: return None
+    try: value = json.loads(sample.get("payload", ""))
+    except (TypeError, json.JSONDecodeError): return None
+    if not isinstance(value, dict) or value.get("device_id") != device_id or value.get("device_type") != NEW_DEVICES[device_id][1]: return None
+    ts = value.get("timestamp")
+    if not isinstance(ts, str): return None
+    try: timestamp = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError: return None
+    if timestamp.tzinfo is None or timestamp.utcoffset() != timezone.utc.utcoffset(timestamp): return None
+    if device_id == "smart-door-lock-01" and value.get("state") not in ("locked", "unlocked"): return None
+    if device_id == "smart-plug-01" and (value.get("state") not in ("on", "off") or not _is_finite_number(value.get("power_w")) or value["power_w"] != (42.0 if value.get("state") == "on" else 0.0)): return None
+    if device_id == "motion-detector-01":
+        motion = value.get("motion_detected")
+        expected = ("occupied", "presence_detected") if motion is True else ("unoccupied", "area_clear")
+        if not isinstance(motion, bool) or (value.get("occupancy"), value.get("event")) != expected: return None
+    return value
 
 DEVICE_PROFILES = {
     1883: {
@@ -222,6 +245,14 @@ def identify_devices(
         for item in mqtt_results.get("checks", {}).get("subscribe", [])
     )):
         inventory.append(_thermostat_from_results(mqtt_results, device_endpoints))
+    subscriptions = (mqtt_results or {}).get("checks", {}).get("subscribe", []) if isinstance(mqtt_results, dict) else []
+    for device_id, (name, kind, topic) in NEW_DEVICES.items():
+        sample = next((s.get("sample_message") for s in subscriptions if s.get("topic") == topic and s.get("allowed")), None)
+        telemetry = _device_telemetry(device_id, sample)
+        matches = [e.get("ip_address") for e in (device_endpoints or ()) if isinstance(e, dict) and e.get("device_id") == device_id and isinstance(e.get("ip_address"), str)]
+        present = len(matches) == 1
+        if present or telemetry:
+            inventory.append({"device_name": name if present else name + " (not detected)", "device_type": kind, "device_id": device_id if present else None, "ip_address": matches[0] if present else None, "port": None, "protocol": "MQTT", "service": "MQTT client", "product": None, "version": None, "status": "Available" if present else "Not detected", "associated_device": f"MQTT Broker ({mqtt_results.get('host')}:{mqtt_results.get('port')})" if isinstance(mqtt_results, dict) and mqtt_results.get("host") else "MQTT Broker", "telemetry": telemetry})
     detected_devices = sum(device["status"] != "Not detected" for device in inventory)
     return {
         "scanned_at": datetime.now(timezone.utc).isoformat(),

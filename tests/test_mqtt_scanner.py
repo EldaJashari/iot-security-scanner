@@ -35,6 +35,10 @@ def _vulnerable_checks():
 
 
 class TestMqttScanner(unittest.TestCase):
+    def test_default_scanner_publish_targets_never_include_device_commands(self):
+        self.assertEqual(mqtt_scanner.DEFAULT_PUBLISH_TOPICS, ["iot/security-test"])
+        self.assertFalse(any(topic.endswith("/command") for topic in mqtt_scanner.DEFAULT_PUBLISH_TOPICS))
+
     def test_build_findings_flags_all_insecure_settings(self):
         findings = mqtt_scanner.build_findings("127.0.0.1", 1883, _vulnerable_checks())
         types = [f["type"] for f in findings]

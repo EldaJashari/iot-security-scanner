@@ -72,6 +72,40 @@ services:
     labels:
       iot.device_id: smart-thermostat-01
 
+  smart-door-lock:
+    build: {context: ., dockerfile: lab/Dockerfile}
+    command: ["python", "lab/door_lock/smart_door_lock.py"]
+    # Intentionally insecure command simulation for this isolated internal lab only.
+    # Never use ALLOW_UNAUTHENTICATED_COMMANDS outside this educational network.
+    environment: {MQTT_BROKER: mosquitto, MQTT_PORT: "1883", ALLOW_UNAUTHENTICATED_COMMANDS: "true"}
+    depends_on: [mosquitto]
+    restart: unless-stopped
+    mem_limit: 64m
+    networks: [iot_lab]
+    labels: {iot.device_id: smart-door-lock-01}
+
+  motion-detector:
+    build: {context: ., dockerfile: lab/Dockerfile}
+    command: ["python", "lab/motion_detector/motion_detector.py"]
+    environment: {MQTT_BROKER: mosquitto, MQTT_PORT: "1883", EVENT_INTERVAL: "5"}
+    depends_on: [mosquitto]
+    restart: unless-stopped
+    mem_limit: 64m
+    networks: [iot_lab]
+    labels: {iot.device_id: motion-detector-01}
+
+  smart-plug:
+    build: {context: ., dockerfile: lab/Dockerfile}
+    command: ["python", "lab/smart_plug/smart_plug.py"]
+    # Intentionally insecure command simulation for this isolated internal lab only.
+    # Never use ALLOW_UNAUTHENTICATED_COMMANDS outside this educational network.
+    environment: {MQTT_BROKER: mosquitto, MQTT_PORT: "1883", ALLOW_UNAUTHENTICATED_COMMANDS: "true"}
+    depends_on: [mosquitto]
+    restart: unless-stopped
+    mem_limit: 64m
+    networks: [iot_lab]
+    labels: {iot.device_id: smart-plug-01}
+
   scanner:
     profiles:
       - tools
