@@ -209,6 +209,8 @@ def build_findings(endpoint_results: list[dict]) -> list[dict]:
         findings.append(finding)
 
     for r in endpoint_results:
+        if not isinstance(r, dict):
+            continue
         path = r.get("path")
         status_code = r.get("status_code")
         auth_status = r.get("auth_status") or _classify_auth_status(status_code, r.get("redirect_location"))

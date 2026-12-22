@@ -169,5 +169,66 @@ class TestHttpScanner(unittest.TestCase):
             self.assertTrue(expected_keys.issubset(item.keys()))
 
 
+    def test_deduplication_and_no_false_positive_on_redirect_or_401(self):
+        endpoints = [
+            {
+                "path": "/login",
+                "url": "http://127.0.0.1:8085/login",
+                "reachable": True,
+                "status_code": 302,
+                "auth_status": "redirect",
+                "is_redirect": True,
+                "redirect_location": "/auth",
+                "unauthenticated_access": False,
+                "server_header": "Werkzeug/3.0",
+                "missing_security_headers": ["X-Content-Type-Options"],
+            },
+            {
+                "path": "/admin",
+                "url": "http://127.0.0.1:8085/admin",
+                "reachable": True,
+                "status_code": 401,
+                "auth_status": "authentication_required",
+                "is_redirect": False,
+                "unauthenticated_access": False,
+                "server_header": "Werkzeug/3.0",
+                "missing_security_headers": ["X-Content-Type-Options"],
+            },
+            {
+                "path": "/admin-copy",
+                "url": "http://127.0.0.1:8085/admin-copy",
+                "reachable": True,
+                "status_code": 403,
+                "auth_status": "authentication_required",
+                "is_redirect": False,
+                "unauthenticated_access": False,
+                "server_header": "Werkzeug/3.0",
+                "missing_security_headers": ["X-Content-Type-Options"],
+            },
+        ]
+        exposed = http_scanner.extract_exposed_info(endpoints)
+        exposed_with_dicts = dict(exposed)
+        exposed_with_dicts["open_endpoints"] = [
+            {"path": ep["path"], "status_code": ep["status_code"]}
+            for ep in endpoints
+            if ep.get("unauthenticated_access")
+        ]
+        target_report = {
+            "target_name": "Lab HTTP",
+            "base_url": "http://127.0.0.1:8085",
+            "reachable": True,
+            "endpoints": endpoints,
+            "exposed_info": exposed_with_dicts,
+        }
+        findings = http_scanner.build_findings(target_report)
+        titles = [f["title"] for f in findings]
+        self.assertNotIn("Unauthenticated HTTP Access", titles)
+        header_findings = [f for f in findings if "Header" in f["title"] or "header" in f["title"].lower()]
+        self.assertLessEqual(len(header_findings), 1)
+        for f in findings:
+            self.assertIn("evidence", f)
+            self.assertNotEqual(f["evidence"], f.get("description"))
+
+
 if __name__ == "__main__":
     unittest.main()
