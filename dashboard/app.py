@@ -4,13 +4,16 @@ import json
 import sys
 from pathlib import Path
 
+import altair as alt
 import streamlit as st
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from dashboard.theme import apply_theme, metric_card
+from dashboard.theme import COLORS, apply_theme, metric_card
+from scanner import device_availability
+from scanner import network_topology
 from scanner import time_utils
 from scanner import docker_launcher
 from main import ScanAlreadyRunningError, run_scan
@@ -19,6 +22,8 @@ REPORTS_DIR = ROOT / "reports"
 PAGES = (
     "Dashboard",
     "Device Inventory",
+    "Device Availability",
+    "Network Topology",
     "Security Findings",
     "Scan History",
     "Security Baseline",
@@ -230,6 +235,11 @@ def _render_dashboard(reports: list[dict]) -> None:
     for column, (label, value, tone) in zip(columns, kpis):
         column.markdown(metric_card(label, value, tone), unsafe_allow_html=True)
 
+    offline = _offline_devices(latest)
+    if offline:
+        st.warning("Offline devices: " + ", ".join(str(item.get("device_name")) for item in offline)
+                   + ". See Device Availability for details.")
+
     st.subheader("Latest baseline")
     baseline_columns = st.columns(3)
     baseline_available = bool(_baseline(latest).get("checks"))
@@ -241,12 +251,16 @@ def _render_dashboard(reports: list[dict]) -> None:
     left, right = st.columns([1, 1])
     with left:
         st.subheader("Finding severity")
-        st.bar_chart(
-            _severity_rows(latest),
-            x="Severity",
-            y="Findings",
-            color="Severity",
-            height=230,
+        # Fixed order and colours, so the chart matches the severity cards above.
+        colors = [COLORS["critical"], COLORS["medium"], COLORS["low"]]
+        st.altair_chart(
+            alt.Chart(alt.Data(values=_severity_rows(latest))).mark_bar().encode(
+                x=alt.X("Severity:N", sort=list(SEVERITIES), title=None, axis=alt.Axis(labelAngle=0)),
+                y=alt.Y("Findings:Q", axis=alt.Axis(tickMinStep=1)),
+                color=alt.Color("Severity:N", legend=None, scale=alt.Scale(domain=list(SEVERITIES), range=colors)),
+                tooltip=["Severity:N", "Findings:Q"],
+            ).properties(height=230),
+            use_container_width=True,
         )
     with right:
         st.subheader("Recent scans")
@@ -270,7 +284,20 @@ def _render_inventory(reports: list[dict]) -> None:
     if not reports:
         st.info("No reports are available.")
         return
-    devices = _inventory(reports[0])
+    offline = _offline_devices(reports[0])
+    offline_types = {item.get("device_type") for item in offline}
+    # An offline device replaces its "(not detected)" placeholder row.
+    devices = [item for item in _inventory(reports[0])
+               if not (item.get("status") == "Not detected" and item.get("device_type") in offline_types)]
+    devices += [{
+        "device_name": item.get("device_name"),
+        "device_type": item.get("device_type"),
+        "device_id": item.get("device_id"),
+        "ip_address": item.get("ip_address"),
+        "port": (item.get("ports") or [None])[0],
+        "service": item.get("service"),
+        "status": "Offline",
+    } for item in offline]
     if not devices:
         st.info("The latest report contains no inventory records.")
         return
@@ -286,6 +313,127 @@ def _render_inventory(reports: list[dict]) -> None:
     ]
     _show_table(rows)
     st.caption(f"Inventory from scan {_report_label(reports[0])}")
+
+
+def _availability(report: dict) -> dict:
+    value = report.get("availability", {})
+    return value if isinstance(value, dict) else {}
+
+
+def _offline_devices(report: dict) -> list[dict]:
+    devices = _availability(report).get("devices", [])
+    return [item for item in devices if isinstance(item, dict)
+            and item.get("availability") == device_availability.OFFLINE] if isinstance(devices, list) else []
+
+
+def _render_availability(reports: list[dict]) -> None:
+    st.title("Device Availability")
+    st.caption("Every known device, including devices that are currently offline")
+    if not reports:
+        st.info("No reports are available.")
+        return
+    index = st.selectbox("Report", range(len(reports)), format_func=lambda value: _report_label(reports[value]),
+                         key=f"availability_report_{reports[0].get('scan_id', 'none')}")
+    section = _availability(reports[index])
+    if not section:
+        st.info("This report was created before availability tracking was added. Run a new scan to see it.")
+        return
+    summary = section.get("summary", {})
+    columns = st.columns(4)
+    kpis = (
+        ("Online", summary.get("online", 0), "pass"),
+        ("Offline", summary.get("offline", 0), "fail"),
+        ("Returned online", summary.get("returned_online", 0), "neutral"),
+        ("Newly discovered", summary.get("newly_discovered", 0), "neutral"),
+    )
+    for column, (label, value, tone) in zip(columns, kpis):
+        column.markdown(metric_card(label, value, tone), unsafe_allow_html=True)
+    scope = "IoT Lab (Docker)" if section.get("scope") == device_availability.LAB_SCOPE else "Ordinary network"
+    st.caption(f"Scan mode: {scope}  |  Compared with: "
+               f"{str(section.get('compared_to_scan_id') or 'first scan in this mode')[:24]}")
+    if summary.get("unknown"):
+        st.warning(f"{summary['unknown']} device(s) could not be verified in this scan. "
+                   "They are not counted as offline.")
+
+    st.subheader("Devices")
+    _show_table([{
+        "Device": item.get("device_name"),
+        "Status": item.get("availability"),
+        "Change": item.get("change"),
+        "IP address": item.get("ip_address"),
+        "Ports": ", ".join(str(port) for port in item.get("ports") or []) or "None (MQTT client)",
+        "Last seen": _format_timestamp(item.get("last_seen")),
+        "Offline since": _format_timestamp(item["offline_since"]) if item.get("offline_since") else "",
+        "First seen": _format_timestamp(item.get("first_seen")),
+        "Reason": item.get("reason"),
+    } for item in section.get("devices", []) if isinstance(item, dict)])
+
+    st.subheader("Change history")
+    events = [item for item in device_availability.availability_events(reports)
+              if item.get("scope") == section.get("scope")]
+    selected = st.multiselect("Changes", device_availability.EVENTS, default=device_availability.EVENTS)
+    _show_table([{
+        "Scanned at": _format_timestamp(item.get("timestamp")),
+        "Device": item.get("device_name"),
+        "Change": item.get("event"),
+        "Was offline since": _format_timestamp(item["was_offline_since"]) if item.get("was_offline_since") else "",
+        "IP address": (f"{item['previous_ip_address']} -> {item['ip_address']}"
+                       if item.get("previous_ip_address") else item.get("ip_address")),
+        "Scan": str(item.get("scan_id", "Unknown"))[:8],
+    } for item in events if item["event"] in selected], empty_message="No device changes recorded yet.")
+
+
+def _render_topology(reports: list[dict]) -> None:
+    st.title("Network Topology")
+    st.caption("How the devices communicate, based only on evidence from the scan")
+    if not reports:
+        st.info("No reports are available.")
+        return
+    index = st.selectbox("Report", range(len(reports)), format_func=lambda value: _report_label(reports[value]),
+                         key=f"topology_report_{reports[0].get('scan_id', 'none')}")
+    report = reports[index]
+    # Older reports hold the evidence but no topology section, so build it here.
+    topology = report.get("topology")
+    if not isinstance(topology, dict):
+        topology = network_topology.build_topology(report)
+    if not topology.get("nodes"):
+        st.info("This report contains no devices to draw.")
+        return
+    summary = topology["summary"]
+    columns = st.columns(4)
+    kpis = (
+        ("Devices", summary["devices"], "neutral"),
+        ("Confirmed links", summary["confirmed_links"], "pass"),
+        ("Inferred links", summary["inferred_links"], "medium"),
+        ("Devices without links", summary["devices_without_links"], "neutral"),
+    )
+    for column, (label, value, tone) in zip(columns, kpis):
+        column.markdown(metric_card(label, value, tone), unsafe_allow_html=True)
+
+    show = st.radio("Show links", ("All", "Confirmed only", "Inferred only"), horizontal=True)
+    wanted = {"Confirmed only": network_topology.CONFIRMED, "Inferred only": network_topology.INFERRED}.get(show)
+    links = [link for link in topology["links"] if wanted is None or link["status"] == wanted]
+    st.image(network_topology.render_svg(topology, links), width=1120)
+    st.caption("Solid line: the scan captured a message from the device through the broker. "
+               "Dashed line: a device claims the connection or is a known client, but no traffic was captured.")
+
+    st.subheader("Links and evidence")
+    _show_table([{
+        "From": link["source_name"],
+        "To": link["target_name"],
+        "Protocol": link["protocol"],
+        "Status": link["status"].capitalize(),
+        "Reason": " ".join(link["reasons"]),
+    } for link in links], empty_message="No links match this selection.")
+    if links:
+        selected = st.selectbox("Inspect link evidence", range(len(links)), format_func=lambda value: (
+            f"{links[value]['source_name']} -> {links[value]['target_name']} "
+            f"({links[value]['protocol']}, {links[value]['status']})"))
+        st.json(links[selected]["evidence"])
+    if topology.get("unresolved_claims"):
+        st.subheader("Claims that could not be matched")
+        st.caption("A device mentioned these connections, but they are not drawn.")
+        _show_table(topology["unresolved_claims"])
 
 
 def _render_findings(reports: list[dict]) -> None:
@@ -355,7 +503,7 @@ def _render_history(reports: list[dict]) -> None:
             "Persistent findings": len(finding_changes.get("persistent", [])),
             "Device changes": sum(len(inventory_changes.get(key, [])) for key in ("newly_detected", "no_longer_detected", "changed")),
         })
-        _show_table(rows, numeric_columns=("New findings", "Resolved findings", "Persistent findings", "Device changes"))
+    _show_table(rows, numeric_columns=("New findings", "Resolved findings", "Persistent findings", "Device changes"))
 
     selected_index = st.selectbox("Inspect scan changes", range(len(reports)), format_func=lambda index: _report_label(reports[index]))
     changes = _change_detection(reports[selected_index])
@@ -555,6 +703,8 @@ def main() -> None:
     renderers = {
         "Dashboard": _render_dashboard,
         "Device Inventory": _render_inventory,
+        "Device Availability": _render_availability,
+        "Network Topology": _render_topology,
         "Security Findings": _render_findings,
         "Scan History": _render_history,
         "Security Baseline": _render_baseline,
