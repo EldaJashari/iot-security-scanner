@@ -21,3 +21,10 @@
 2. **Minimize Information Disclosure:** Avoid exposing internal network/MQTT broker details and verbose server banners on unauthenticated endpoints.
 3. **Add Security Headers:** Configure `X-Content-Type-Options: nosniff`, appropriate `Cache-Control` directives for sensitive/dynamic responses, and `Content-Security-Policy` where HTML/web content is served.
 4. **Encrypt Transport:** Use TLS/HTTPS instead of plain HTTP for sensitive device management and telemetry traffic.
+
+
+## Perditesimi i skemes dhe verifikimit (HTTP Scanner)
+- Fushat e reja: auth_status, redirect_endpoints, fingerprint_evidence.classification (unknown / partial / identified), fingerprint_evidence.match_confidence.
+- 302 dhe 401/403 nuk raportohen me si unauthenticated_access te rreme.
+- evidence teknike mbahet e ndare nga pershkrimi, me deduplikim dhe mbrojtje per elemente jo-dict te open_endpoints.
+- Shembull fushe: target_name, reachable, redirect_endpoints, fingerprint_evidence, findings.
