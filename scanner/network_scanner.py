@@ -82,7 +82,7 @@ def scan_network(target: str = DEFAULT_TARGET, ports: str = DEFAULT_PORTS, timeo
         service_scans.append(_nmap(["nmap", "-sV", "-n", *port_selection, "-oX", "-", *sorted(active)], timeout))
         # Nmap's top-1000 list does not reliably include the lab's MQTT port.
         # Explicitly probe 1883 on the same active, launcher-supplied hosts.
-        service_scans.append(_nmap(["nmap", "-sV", "-n", "-p", "1883", "-oX", "-", *sorted(active)], timeout))
+        service_scans.append(_nmap(["nmap", "-sT", "-Pn", "-n", "-p", "1883", "-oX", "-", *sorted(active)], timeout))
     seen_ports = set()
     for services in service_scans:
         for host in services.findall("host"):
