@@ -22,6 +22,7 @@ PAGES = (
     "Security Findings",
     "Scan History",
     "Security Baseline",
+    "CVE Mapping",
     "Reports",
 )
 SEVERITIES = ("High", "Medium", "Low")
@@ -317,6 +318,14 @@ def _render_findings(reports: list[dict]) -> None:
         st.subheader(finding.get("finding", finding.get("type", "Finding")))
         st.write(finding.get("detail") or "No additional detail was recorded.")
         st.markdown(f"**Recommendation:** {finding.get('recommendation') or 'No recommendation recorded.'}")
+        for reference in finding.get("cve_references", []) or []:
+            if isinstance(reference, dict) and reference.get("cve_ids"):
+                confirmed = reference.get("confirmed_cve_ids", [])
+                potential = reference.get("potential_cve_ids", [])
+                shown = (confirmed or potential)[:8]
+                st.markdown(f"**Related CVEs for {reference.get('software')}:** {len(confirmed)} confirmed, "
+                            f"{len(potential)} potential (e.g. {', '.join(shown)}).  \n"
+                            "See the CVE Mapping page for details.")
         with st.expander("Evidence"):
             st.json(finding.get("evidence", {}))
 
@@ -406,6 +415,95 @@ def _render_baseline(reports: list[dict]) -> None:
             st.json(check.get("evidence", {}))
 
 
+CVE_STATUS_LABELS = {
+    "confirmed": "Confirmed match",
+    "potential": "Potential match",
+    "no_reliable_match": "No reliable match",
+    "not_checked": "Not checked",
+}
+
+
+def _cve_mapping(report: dict) -> dict:
+    value = report.get("cve_mapping", {})
+    return value if isinstance(value, dict) else {}
+
+
+def _render_cves(reports: list[dict]) -> None:
+    st.title("CVE Mapping")
+    st.caption("Detected software versions matched against the NIST National Vulnerability Database")
+    if not reports:
+        st.info("No reports are available.")
+        return
+    index = st.selectbox("Report", range(len(reports)), format_func=lambda value: _report_label(reports[value]),
+                         key=f"cve_report_{reports[0].get('scan_id', 'none')}")
+    mapping = _cve_mapping(reports[index])
+    if not mapping:
+        st.info("This report was created before CVE mapping was added. Run a new scan to see CVE results.")
+        return
+    summary = mapping.get("summary", {}) if isinstance(mapping.get("summary"), dict) else {}
+    columns = st.columns(4)
+    kpis = (
+        ("Software checked", summary.get("software_checked", 0), "neutral"),
+        ("Confirmed CVEs", summary.get("confirmed_cves", 0), "high"),
+        ("Potential CVEs", summary.get("potential_cves", 0), "medium"),
+        ("No reliable match", summary.get("software_no_reliable_match", 0), "low"),
+    )
+    for column, (label, value, tone) in zip(columns, kpis):
+        column.markdown(metric_card(label, value, tone), unsafe_allow_html=True)
+
+    status = mapping.get("status", "unknown")
+    st.caption(f"Source: {mapping.get('source', 'NVD')}  |  Status: {status}  |  "
+               f"Checked at: {_format_timestamp(mapping.get('checked_at'))}")
+    if status in ("not_checked", "partial", "error"):
+        st.warning(mapping.get("error") or "Some software could not be checked against NVD "
+                   "(no internet access or NVD unavailable). See the reason for each item below.")
+    if mapping.get("note"):
+        st.caption(mapping["note"])
+
+    software = [item for item in mapping.get("software", []) if isinstance(item, dict)]
+    rows = []
+    for item in software:
+        cves = [cve for cve in item.get("cves", []) if isinstance(cve, dict)]
+        scores = [cve.get("cvss_score") for cve in cves if isinstance(cve.get("cvss_score"), (int, float))]
+        rows.append({
+            "Software": item.get("raw_product") or item.get("product"),
+            "Version": item.get("version") or "unknown",
+            "Seen on": ", ".join(f"{p.get('host')}:{p.get('port')}" for p in item.get("observed_on", [])),
+            "Detected by": ", ".join(sorted({str(p.get("source")) for p in item.get("observed_on", [])})),
+            "Result": CVE_STATUS_LABELS.get(item.get("status"), item.get("status")),
+            "CVEs": len(cves),
+            "Highest CVSS": max(scores) if scores else None,
+        })
+    _show_table(rows, empty_message="No software with a product name was detected in this scan.",
+                numeric_columns=("CVEs",))
+
+    for item in software:
+        cves = [cve for cve in item.get("cves", []) if isinstance(cve, dict)]
+        title = f"{item.get('raw_product') or item.get('product')} {item.get('version') or ''}".strip()
+        with st.expander(f"{title} - {CVE_STATUS_LABELS.get(item.get('status'), item.get('status'))} ({len(cves)} CVE)"):
+            st.write(item.get("reason") or "")
+            if item.get("data_origin"):
+                st.caption(f"Data from: {item['data_origin']}")
+            if cves:
+                _show_table([{
+                    "CVE": cve.get("cve_id"),
+                    "Match": cve.get("match"),
+                    "CVSS": cve.get("cvss_score"),
+                    "Severity": cve.get("severity"),
+                    "Affected versions": "; ".join(cve.get("affected_versions", [])),
+                    "NVD": cve.get("nvd_url"),
+                } for cve in cves])
+                selected = st.selectbox("Inspect CVE", range(len(cves)),
+                                        format_func=lambda value, cves=cves: cves[value].get("cve_id"),
+                                        key=f"cve_{index}_{title}")
+                cve = cves[selected]
+                st.markdown(f"**{cve.get('cve_id')}** | CVSS {cve.get('cvss_version') or ''} "
+                            f"{cve.get('cvss_score') or 'n/a'} {cve.get('severity') or ''}")
+                st.write(cve.get("description") or "No description in NVD.")
+                links = [cve.get("nvd_url")] + list(cve.get("references", []))
+                st.markdown("\n".join(f"- {link}" for link in links if link))
+
+
 def _render_reports(reports: list[dict]) -> None:
     st.title("Reports")
     st.caption("Browse and download saved JSON assessment reports")
@@ -455,6 +553,7 @@ def main() -> None:
         "Security Findings": _render_findings,
         "Scan History": _render_history,
         "Security Baseline": _render_baseline,
+        "CVE Mapping": _render_cves,
         "Reports": _render_reports,
     }
     renderers[page](reports)

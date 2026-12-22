@@ -12,6 +12,7 @@ from scanner import risk_analyzer
 from scanner import report_generator
 from scanner import scan_history
 from scanner import container_probe
+from scanner import cve_mapper
 
 
 def _service_targets(network_results):
@@ -156,6 +157,16 @@ def _run_scan_workflow(progress_callback=None):
         },
         baseline=baseline,
     )
+
+    # 5. CVE mapping (NVD). Inside the isolated lab container there is no
+    # internet, so it is recorded as not checked and the host completes it.
+    progress("Mapping detected software versions to CVEs (NVD)")
+    try:
+        cve_mapper.enrich_report(report, allow_network=not dynamic_lab)
+        cve_mapper.print_summary(report["cve_mapping"])
+    except Exception as exc:  # CVE mapping must never break a scan.
+        report["cve_mapping"] = {"source": cve_mapper.SOURCE_NAME, "status": "error",
+                                 "error": str(exc), "software": [], "summary": {}}
     report = scan_history.record_scan(report)
 
     report_path = report_generator.save_report(report)
