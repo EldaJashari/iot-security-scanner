@@ -9,6 +9,8 @@ import subprocess
 import uuid
 from typing import Iterable
 
+from scanner import cve_mapper
+
 
 LAB_NETWORK_NAME = "iot-security-lab"
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -332,6 +334,15 @@ def run_container_scan(docker_command: str = "docker", timeout: float = 600.0,
     if not isinstance(report, dict) or not report.get("scan_id") or not report.get("report_path"):
         raise RuntimeError("Scanner container returned an incomplete scan report.")
     host_path, saved_report = _load_host_report(report["report_path"], report["scan_id"])
+    # The lab network is internal, so the container could not reach NVD.
+    # Complete the CVE mapping here on the host (report and history copy).
+    if progress_callback is not None:
+        progress_callback("Mapping detected software versions to CVEs (NVD)")
+    try:
+        saved_report = cve_mapper.enrich_saved_report(host_path)
+    except (OSError, ValueError) as exc:
+        saved_report.setdefault("cve_mapping", {"source": cve_mapper.SOURCE_NAME, "status": "error",
+                                                "error": str(exc), "software": [], "summary": {}})
     report["container_report_path"] = report["report_path"]
     report["report_path"] = str(host_path)
     # Return the persisted artifact, keeping the exact metadata returned by the
